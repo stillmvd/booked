@@ -33,6 +33,8 @@ export type IconName =
   | "chevron-down"
   | "chevron-up"
   | "chevron-right"
+  | "chevron-left"
+  | "more"
   | "blocked"
   | "sidebar"
   | "plus"
@@ -84,7 +86,9 @@ export type IconName =
   | "download"
   | "sliders"
   | "arrow-down"
-  | "arrow-up";
+  | "arrow-up"
+  | "spark"
+  | "settings";
 
 export const ICONS: Record<IconName, IconNode> = {
   search: [
@@ -95,6 +99,12 @@ export const ICONS: Record<IconName, IconNode> = {
   "chevron-down": [["path", { d: "M4 6.5 8 10.5 12 6.5" }]],
   "chevron-up": [["path", { d: "M4 9.5 8 5.5 12 9.5" }]],
   "chevron-right": [["path", { d: "M6.5 4 10.5 8 6.5 12" }]],
+  "chevron-left": [["path", { d: "M10 4 6 8l4 4" }]],
+  more: [
+    ["circle", { cx: 3.5, cy: 8, r: 1, fill: "currentColor", stroke: "none" }],
+    ["circle", { cx: 8, cy: 8, r: 1, fill: "currentColor", stroke: "none" }],
+    ["circle", { cx: 12.5, cy: 8, r: 1, fill: "currentColor", stroke: "none" }],
+  ],
   blocked: [
     ["circle", { cx: 8, cy: 8, r: 5.25 }],
     ["path", { d: "M4.3 11.7 11.7 4.3" }],
@@ -272,6 +282,16 @@ export const ICONS: Record<IconName, IconNode> = {
   ],
   "arrow-down": [["path", { d: "M8 3v10M4.5 9.5 8 13l3.5-3.5" }]],
   "arrow-up": [["path", { d: "M8 13V3M4.5 6.5 8 3l3.5 3.5" }]],
+  spark: [["path", { d: "M8 2l1.45 4.55L14 8l-4.55 1.45L8 14l-1.45-4.55L2 8l4.55-1.45Z" }]],
+  settings: [
+    ["circle", { cx: 8, cy: 8, r: 2 }],
+    [
+      "path",
+      {
+        d: "M12.59 9.86a1.02 1.02 0 0 0 .2 1.13l.04.04a1.24 1.24 0 1 1-1.75 1.75l-.04-.04a1.02 1.02 0 0 0-1.13-.2 1.02 1.02 0 0 0-.62.94V13.58a1.24 1.24 0 0 1-2.48 0v-.06a1.02 1.02 0 0 0-.67-.93 1.02 1.02 0 0 0-1.13.2l-.04.04a1.24 1.24 0 1 1-1.75-1.75l.04-.04a1.02 1.02 0 0 0 .2-1.13 1.02 1.02 0 0 0-.94-.62H2.42a1.24 1.24 0 0 1 0-2.48h.06a1.02 1.02 0 0 0 .93-.67 1.02 1.02 0 0 0-.2-1.13l-.04-.04a1.24 1.24 0 1 1 1.75-1.75l.04.04a1.02 1.02 0 0 0 1.13.2h.06a1.02 1.02 0 0 0 .62-.94V2.42a1.24 1.24 0 0 1 2.48 0v.06a1.02 1.02 0 0 0 .62.94 1.02 1.02 0 0 0 1.13-.2l.04-.04a1.24 1.24 0 1 1 1.75 1.75l-.04.04a1.02 1.02 0 0 0-.2 1.13v.06a1.02 1.02 0 0 0 .94.62H13.58a1.24 1.24 0 0 1 0 2.48h-.06a1.02 1.02 0 0 0-.93.62z",
+      },
+    ],
+  ],
 };
 
 const PLATFORM_ICONS: Record<string, SimpleIcon> = {

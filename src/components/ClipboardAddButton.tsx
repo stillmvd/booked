@@ -8,13 +8,14 @@ const LABEL = "Добавить из буфера";
 
 interface ClipboardAddButtonProps {
   className: string;
+  label?: string;
   onAdd: (url: string) => void;
   onNoLink: (hint: string) => void;
 }
 
 const HOVER_DELAY_MS = 150;
 
-export function ClipboardAddButton({ className, onAdd, onNoLink }: ClipboardAddButtonProps) {
+export function ClipboardAddButton({ className, label, onAdd, onNoLink }: ClipboardAddButtonProps) {
   const [preview, setPreview] = useState<string | null>(null);
   const [checked, setChecked] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -78,6 +79,7 @@ export function ClipboardAddButton({ className, onAdd, onNoLink }: ClipboardAddB
       onClick={handleClick}
     >
       <Icon name="clipboard" />
+      {label ? <span>{label}</span> : null}
     </button>
   );
 }

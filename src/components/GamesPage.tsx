@@ -1,9 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+} from "react";
 import { createPortal } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { downloadDir } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 
 import {
   gameDeleteFolder,
@@ -32,7 +41,7 @@ import { downloadPostIndex, formatSize, isVersionNumber, STATUS_LABELS } from ".
 import { ARCHIVE_EXTENSIONS } from "../lib/gameImport";
 import { newestIds, openGroups, toastText } from "../lib/gameVersions";
 import { useGameRuns } from "../lib/gameRuns";
-import { gamesSnapshot, loadGames, publishGames, rememberGames, subscribeGames } from "../lib/gamesStore";
+import { gamesLoadedAt, gamesSnapshot, loadGames, publishGames, rememberGames, subscribeGames } from "../lib/gamesStore";
 import { importState, startImport as beginImport, subscribeImport, takeImportResult } from "../lib/importJob";
 import type { ImportResult, ImportTarget } from "../lib/importJob";
 import { canDownload, downloadButtonLabel, progressByGame, selectedWeight } from "../lib/downloads";
@@ -53,7 +62,6 @@ import {
   type RateFilter,
 } from "../lib/gameFilters";
 import type { Rect } from "../lib/menuPosition";
-import { prefersReducedMotion } from "../lib/motion";
 import { hostOf } from "../lib/plate";
 import { pluralizeRu } from "../lib/pluralizeRu";
 import { readStored, writeStored } from "../lib/storage";
@@ -75,16 +83,16 @@ import { GameMergeToast } from "./GameMergeToast";
 import { GamePanel } from "./GamePanel";
 import { GamesEmpty } from "./GamesEmpty";
 import { GamesFilterPopover } from "./GamesFilterPopover";
-import { STATUS_GLOW, StatusGlyph } from "./StatusGlyph";
 import { Icon } from "./Icon";
 import { ImportPocket } from "./ImportPocket";
 import { RateOfferBar } from "./RateOfferBar";
 import { Modal } from "./Modal";
 import { ShowcaseNote } from "./ShowcaseNote";
 import { GameTagDictionary } from "./GameTagDictionary";
-import { GameTagFilter } from "./GameTagFilter";
 import { GameVersionPick } from "./GameVersionPick";
 import { GameVersionsNote } from "./GameVersionsNote";
+
+import type { GameStatusFilter } from "../lib/history";
 
 const GAMES_CHECK_PROGRESS_EVENT = "games:check-progress";
 const GAMES_DROPPED_EVENT = "games:dropped";
@@ -94,10 +102,21 @@ const WISH_BY_DATE_KEY = "booked.games.wishByDate";
 const ORDER_KEY = "booked.games.order";
 const WISH_ORDER_KEY = "booked.games.wishOrder";
 const MERGE_HOLD_MS = 2_147_483_647;
+const GAMES_FRESH_MS = 10_000;
 
-type GameFilter = GameStatus | "all" | "gone";
+type GameFilter = GameStatusFilter;
 
 const STATUS_TILES: GameStatus[] = ["wish", "new", "playing", "finished", "disliked"];
+
+const STATUS_COLOR: Record<GameFilter, string> = {
+  all: "var(--accent)",
+  wish: "var(--accent)",
+  new: "var(--dim)",
+  playing: "#f59e0b",
+  finished: "#5fc98a",
+  disliked: "#71717a",
+  gone: "var(--warn)",
+};
 
 function pocketOf(game: Game): "wish" | "gone" | null {
   if (game.folderPath !== null || game.status === "disliked") return null;
@@ -183,21 +202,35 @@ function scheduleMerge(entry: PendingMerge, delayMs: number) {
 }
 
 interface GamesPageProps {
-  sidebar: (extra: ReactNode) => ReactNode;
   query: string;
   bookmarkHits: Bookmark[];
   highlightId: number | null;
+  onHighlightConsumed: () => void;
+  status: GameFilter;
+  onStatusChange: (next: GameFilter | ((current: GameFilter) => GameFilter)) => void;
+  openId: number | null;
+  onOpenIdChange: (next: number | null | ((current: number | null) => number | null)) => void;
+  onCloseGame: () => void;
   onOpenBookmark: (bookmark: Bookmark) => void;
   onGoToBookmarks: () => void;
+  onOpenSearch: () => void;
+  onClearSearch: () => void;
 }
 
 export function GamesPage({
-  sidebar,
   query,
   bookmarkHits,
   highlightId,
+  onHighlightConsumed,
+  status,
+  onStatusChange: setStatus,
+  openId,
+  onOpenIdChange: setOpenId,
+  onCloseGame,
   onOpenBookmark,
   onGoToBookmarks,
+  onOpenSearch,
+  onClearSearch,
 }: GamesPageProps) {
   const [games, setGames] = useState<Game[]>(() => gamesSnapshot()?.games ?? []);
   const [versions, setVersions] = useState<GameVersionGroup[]>(() => gamesSnapshot()?.versions ?? []);
@@ -214,8 +247,8 @@ export function GamesPage({
   const [loaded, setLoaded] = useState(() => gamesSnapshot() !== null);
   const [error, setError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
-  const [status, setStatus] = useState<GameFilter>("all");
   const [checking, setChecking] = useState<CheckProgress | null>(null);
+  const [checkStarting, setCheckStarting] = useState(false);
   const [tags, setTags] = useState<string[]>([]);
   const [dictOpen, setDictOpen] = useState(false);
   const [rateFilter, setRateFilter] = useState<RateFilter>(null);
@@ -223,9 +256,9 @@ export function GamesPage({
   const [engine, setEngine] = useState<string | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
-  const [openId, setOpenId] = useState<number | null>(null);
-  const [closing, setClosing] = useState(false);
-  const sheetRef = useRef<HTMLDivElement>(null);
+  const screenRef = useRef<HTMLDivElement>(null);
+  const savedScrollRef = useRef(0);
+  const prevOpenIdRef = useRef<number | null>(openId);
   const [libraryOrder, setLibraryOrder] = useState(() =>
     storedOrder(readStored(ORDER_KEY, null), readStored(GROUP_BY_LAUNCH_KEY, false), "launch", LIBRARY_ORDERS),
   );
@@ -264,6 +297,10 @@ export function GamesPage({
   const [dropping, setDropping] = useState(false);
   const busyRef = useRef(false);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const shelfTabsRef = useRef<HTMLDivElement>(null);
+  const shelfTabRefs = useRef<Partial<Record<GameFilter, HTMLButtonElement | null>>>({});
+  const [shelfBar, setShelfBar] = useState({ left: 0, width: 0, ready: false });
+  const [shelfBarAnimated, setShelfBarAnimated] = useState(false);
   function apply(library: GamesLibraryState) {
     setRoot(library.root);
     setRootAvailable(library.rootAvailable);
@@ -295,11 +332,13 @@ export function GamesPage({
   useEffect(() => {
     let alive = true;
     const unsubscribe = subscribeGames(apply);
-    loadGames().catch((err) => {
-      if (!alive) return;
-      setError(userMessage(err));
-      setLoaded(true);
-    });
+    if (gamesSnapshot() === null || Date.now() - gamesLoadedAt() > GAMES_FRESH_MS) {
+      loadGames().catch((err) => {
+        if (!alive) return;
+        setError(userMessage(err));
+        setLoaded(true);
+      });
+    }
     const unlistenCheck = listen<CheckProgress>(GAMES_CHECK_PROGRESS_EVENT, (e) =>
       setChecking(e.payload.total > 0 ? e.payload : null),
     );
@@ -433,9 +472,9 @@ export function GamesPage({
       e.preventDefault();
       setDropping(false);
       const id = Number(card.dataset.gameId);
+      if (openId === null) savedScrollRef.current = bodyRef.current?.scrollTop ?? 0;
       setCoverDrop({ id, image: pick });
       setSelected(id);
-      setClosing(false);
       setOpenId(id);
       return;
     }
@@ -568,6 +607,11 @@ export function GamesPage({
       setGames((list) => list.filter((game) => game.id !== id));
       setSelected((current) => (current === id ? null : current));
       setOpenId((current) => (current === id ? null : current));
+      if (openId === id) {
+        requestAnimationFrame(() => {
+          if (bodyRef.current) bodyRef.current.scrollTop = savedScrollRef.current;
+        });
+      }
     });
   }
 
@@ -577,6 +621,11 @@ export function GamesPage({
       setGames((list) => list.filter((game) => game.id !== id));
       setSelected((current) => (current === id ? null : current));
       setOpenId((current) => (current === id ? null : current));
+      if (openId === id) {
+        requestAnimationFrame(() => {
+          if (bodyRef.current) bodyRef.current.scrollTop = savedScrollRef.current;
+        });
+      }
     });
   }
 
@@ -598,7 +647,14 @@ export function GamesPage({
   }
 
   function checkNow() {
-    return guarded(async () => void publishGames(await gamesCheck(true)));
+    setCheckStarting(true);
+    return guarded(async () => {
+      try {
+        publishGames(await gamesCheck(true));
+      } finally {
+        setCheckStarting(false);
+      }
+    });
   }
 
   function handleOpenPage(id: number) {
@@ -692,25 +748,22 @@ export function GamesPage({
       closePanel();
       return;
     }
+    if (openId === null) savedScrollRef.current = bodyRef.current?.scrollTop ?? 0;
     setSelected(id);
-    setClosing(false);
     setOpenId(id);
   }
 
   function closePanel() {
     if (openId === null) return;
-    if (prefersReducedMotion()) finishClose();
-    else setClosing(true);
+    setCoverDrop(null);
+    onCloseGame();
   }
 
-  function finishClose() {
-    const id = openId;
-    setClosing(false);
-    setOpenId(null);
-    setCoverDrop(null);
-    requestAnimationFrame(() =>
-      document.querySelector<HTMLElement>(`.games-grid .game-card[data-game-id="${id}"] .game-card-open`)?.focus({ preventScroll: true }),
-    );
+  function filterByTag(name: string) {
+    setTags([name]);
+    setStatus("all");
+    resetFilters();
+    closePanel();
   }
 
   const badgeGroups = useRef(new Map<number, GameVersionGroup>());
@@ -725,17 +778,16 @@ export function GamesPage({
   const onCardVersions = useCallback((id: number) => cardActions.current.openVersions(id), []);
 
   useEffect(() => {
-    if (highlightId === null || !games.some((game) => game.id === highlightId)) return;
-    setSelected(highlightId);
-    setOpenId(highlightId);
-  }, [highlightId, games]);
-
-  useEffect(() => {
+    if (highlightId === null) return;
     const target = games.find((game) => game.id === highlightId);
     if (!target) return;
+    if (openId === null) savedScrollRef.current = bodyRef.current?.scrollTop ?? 0;
     const pocket = pocketOf(target);
     setStatus((current) => pocket ?? (current === "gone" || current === "wish" ? "all" : current));
-  }, [highlightId, loaded]);
+    setSelected(highlightId);
+    setOpenId(highlightId);
+    onHighlightConsumed();
+  }, [highlightId, games, openId, setStatus, setOpenId, onHighlightConsumed]);
 
   useEffect(() => {
     if (dialog && !games.some((game) => game.id === dialog.id)) setDialog(null);
@@ -825,6 +877,7 @@ export function GamesPage({
   }, [status]);
 
   const goneCount = useMemo(() => visibleGames.filter((game) => pocketOf(game) === "gone").length, [visibleGames]);
+  const allCount = useMemo(() => visibleGames.filter((game) => inPool(game, "all")).length, [visibleGames]);
   const pool = useMemo(() => visibleGames.filter((game) => inPool(game, status)), [visibleGames, status]);
 
   useEffect(() => {
@@ -926,6 +979,45 @@ export function GamesPage({
   useEffect(() => writeStored(WISH_ORDER_KEY, wishOrder), [wishOrder]);
 
   const activeFilters = (rateOn !== null ? 1 : 0) + (engine !== null ? 1 : 0) + (favoriteOn ? 1 : 0);
+  const filterBadge = activeFilters + tags.length;
+
+  useLayoutEffect(() => {
+    const container = shelfTabsRef.current;
+    const activeEl = shelfTabRefs.current[status];
+    if (!container || !activeEl) {
+      setShelfBar((prev) => (prev.ready ? { ...prev, ready: false } : prev));
+      return;
+    }
+
+    const measure = () => {
+      const left = activeEl.offsetLeft;
+      const width = activeEl.offsetWidth;
+      setShelfBar((prev) =>
+        prev.ready && prev.left === left && prev.width === width ? prev : { left, width, ready: true },
+      );
+    };
+
+    measure();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    observer?.observe(container);
+    observer?.observe(activeEl);
+
+    let cancelled = false;
+    void document.fonts?.ready.then(() => {
+      if (!cancelled) measure();
+    });
+
+    return () => {
+      cancelled = true;
+      observer?.disconnect();
+    };
+  }, [status, root, games.length, allCount, statusCounts, goneCount]);
+
+  useEffect(() => {
+    if (!shelfBar.ready || shelfBarAnimated) return;
+    const frame = requestAnimationFrame(() => setShelfBarAnimated(true));
+    return () => cancelAnimationFrame(frame);
+  }, [shelfBar.ready, shelfBarAnimated]);
 
   function resetFilters() {
     setRateFilter(null);
@@ -936,19 +1028,25 @@ export function GamesPage({
   const openGame = openId === null ? null : (games.find((game) => game.id === openId) ?? null);
 
   useEffect(() => {
-    if (openId !== null && openGame === null) setOpenId(null);
-  }, [openId, openGame]);
+    if (loaded && openId !== null && openGame === null) setOpenId(null);
+  }, [loaded, openId, openGame, setOpenId]);
 
   useEffect(() => {
-    if (openId !== null) sheetRef.current?.focus({ preventScroll: true });
+    const prev = prevOpenIdRef.current;
+    prevOpenIdRef.current = openId;
+    if (openId !== null) {
+      screenRef.current?.focus({ preventScroll: true });
+    } else if (prev !== null) {
+      setCoverDrop(null);
+      requestAnimationFrame(() => {
+        if (bodyRef.current) bodyRef.current.scrollTop = savedScrollRef.current;
+        document.querySelector<HTMLElement>(`.games-grid .game-card[data-game-id="${prev}"] .game-card-open`)?.focus({ preventScroll: true });
+      });
+    }
   }, [openId]);
 
   const searching = query.trim() !== "";
   const statusLabel = status === "all" || status === "gone" ? "" : STATUS_LABELS[status];
-  const pageTitle = status === "all" ? "Игры" : status === "gone" ? "Без папки" : statusLabel;
-  const countNote = !root
-    ? "Папка не выбрана"
-    : pluralizeRu(shown.length, ["игра", "игры", "игр"]) + (scanning ? " · смотрю, что в папке…" : "");
   const menuGame = menu === null ? null : (games.find((g) => g.id === menu.id) ?? null);
   const dialogGame = dialog === null ? null : (games.find((g) => g.id === dialog.id) ?? null);
   const waitingMerges = pendingMerges.filter((entry) => !entry.running);
@@ -1044,134 +1142,154 @@ export function GamesPage({
 
   const gamesNode = shown.length === 0 ? emptyNode : gridNode;
 
-  const sideNode =
-    root && games.length > 0 ? (
-      <div className="games-side">
-        <div
-          className={"games-status-tiles" + (STATUS_TILES.includes(status as GameStatus) ? " picked" : "")}
-          role="group"
-          aria-label="Фильтр по статусу"
-        >
-          {STATUS_TILES.map((value) => {
-            const label = STATUS_LABELS[value];
-            const count = statusCounts.get(value) ?? 0;
-            const on = status === value;
-            return (
-              <button
-                key={value}
-                type="button"
-                className={"games-status-tile " + value + (value === "wish" ? " wide" : "") + (count === 0 ? " empty" : "")}
-                style={{ "--tile-glow": STATUS_GLOW[value] } as React.CSSProperties}
-                aria-pressed={on}
-                aria-label={`${label}, ${count} ${pluralizeRu(count, ["игра", "игры", "игр"])}`}
-                title={on ? "Показать все игры" : undefined}
-                onClick={() => setStatus(on ? "all" : value)}
-              >
-                <StatusGlyph status={value} className="games-status-glyph" />
-                <span className="games-status-text">
-                  <span className="games-status-n">{count}</span>
-                  <span className="games-status-label">{label}</span>
-                </span>
-                {on ? (
-                  <span className="games-status-x" aria-hidden="true">
-                    <Icon name="close" />
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-        <RateOfferBar games={games} onNotMine={(id) => handleStatus(id, "disliked")} />
-        <GameTagFilter
-          rows={poolTagRows}
-          selected={tags}
-          onToggle={(name) => setTags((current) => toggleTag(current, name))}
-          onDictionary={() => setDictOpen(true)}
-        />
-        <ImportPocket />
-        {goneCount > 0 ? (
-          <div className="games-gone-pocket">
-            <Icon name="alert" />
-            <p>
-              {status === "gone" ? "Показаны " : ""}
-              {goneCount} {pluralizeRu(goneCount, ["игра", "игры", "игр"])} без папки
-              <small>Папок нет на диске</small>
-            </p>
-            <button type="button" className="games-gone-btn" onClick={() => setStatus(status === "gone" ? "all" : "gone")}>
-              {status === "gone" ? "Все игры" : "Показать"}
-            </button>
-          </div>
-        ) : null}
-      </div>
-    ) : null;
-
   return (
-    <div className="split">
-      {sidebar(sideNode ?? <ImportPocket />)}
+    <>
       <div
         className={dropping ? "main games-main drop-target" : "main games-main"}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
       >
-        <div className={"games-body" + (openGame ? " under-sheet" : "")} ref={bodyRef} inert={openGame !== null}>
-          <div className="app-head app-head-games">
-            <div className="folder-title">
-              <h1>
-                <b>{pageTitle}</b>
-              </h1>
-              {loaded ? (
-                <span className="folder-count">
-                  {root ? <span className="folder-count-n">{shown.length}</span> : null}
-                  <span className="folder-count-note">{countNote}</span>
-                </span>
-              ) : null}
-            </div>
+        <div className="games-body" ref={bodyRef} hidden={openGame !== null}>
+          {root && games.length > 0 ? (
+            <div className="app-head app-head-games">
+              <div className="games-shelf">
+                <div className="shelf-bar-row">
+                  <div ref={shelfTabsRef} className="shelf-tabs" role="navigation" aria-label="Статусы игр">
+                    <button
+                      ref={(el) => {
+                        shelfTabRefs.current.all = el;
+                      }}
+                      type="button"
+                      className={"shelf-tab" + (status === "all" ? " active" : "")}
+                      aria-current={status === "all" ? "page" : undefined}
+                      onClick={() => setStatus("all")}
+                    >
+                      <span className="shelf-tab-label">Все</span>
+                      <span className="shelf-cnt">{allCount}</span>
+                    </button>
+                    {STATUS_TILES.map((value) => {
+                      const active = status === value;
+                      const count = statusCounts.get(value) ?? 0;
+                      return (
+                        <button
+                          key={value}
+                          ref={(el) => {
+                            shelfTabRefs.current[value] = el;
+                          }}
+                          type="button"
+                          className={"shelf-tab" + (active ? " active" : "")}
+                          aria-current={active ? "page" : undefined}
+                          onClick={() => setStatus(value)}
+                        >
+                          <span
+                            className="games-shelf-dot"
+                            style={{ "--dot-col": STATUS_COLOR[value] } as React.CSSProperties}
+                            aria-hidden="true"
+                          />
+                          <span className="shelf-tab-label">{STATUS_LABELS[value]}</span>
+                          <span className="shelf-cnt">{count}</span>
+                        </button>
+                      );
+                    })}
+                    {goneCount > 0 ? (
+                      <button
+                        ref={(el) => {
+                          shelfTabRefs.current.gone = el;
+                        }}
+                        type="button"
+                        className={"shelf-tab" + (status === "gone" ? " active" : "")}
+                        aria-current={status === "gone" ? "page" : undefined}
+                        onClick={() => setStatus("gone")}
+                      >
+                        <span
+                          className="games-shelf-dot"
+                          style={{ "--dot-col": STATUS_COLOR.gone } as React.CSSProperties}
+                          aria-hidden="true"
+                        />
+                        <span className="shelf-tab-label">Без папки</span>
+                        <span className="shelf-cnt">{goneCount}</span>
+                      </button>
+                    ) : null}
+                    <span
+                      className={shelfBarAnimated ? "shelf-bar animated" : "shelf-bar"}
+                      aria-hidden="true"
+                      style={
+                        shelfBar.ready
+                          ? ({
+                              width: `${shelfBar.width}px`,
+                              transform: `translateX(${shelfBar.left}px)`,
+                              "--shelf-bar-col": STATUS_COLOR[status],
+                            } as React.CSSProperties)
+                          : { opacity: 0 }
+                      }
+                    />
+                  </div>
 
-            <div className="acts">
-              {root ? (
-                <button
-                  type="button"
-                  id="games-filter-btn"
-                  className={"games-filter-btn" + (filtersOpen ? " open" : "")}
-                  aria-haspopup="dialog"
-                  aria-expanded={filtersOpen}
-                  aria-label={activeFilters > 0 ? `Фильтры, включено: ${activeFilters}` : "Фильтры"}
-                  onClick={() => setFiltersOpen((current) => !current)}
-                >
-                  <Icon name="sliders" />
-                  Фильтры
-                  {activeFilters > 0 ? <span className="games-filter-badge">{activeFilters}</span> : null}
-                </button>
-              ) : null}
-              {root ? (
-                <button
-                  type="button"
-                  className="icon-btn head-round-btn"
-                  aria-label="Добавить игру"
-                  title="Добавить игру"
-                  onClick={() => pickArchive()}
-                  disabled={importing}
-                >
-                  <Icon name="plus" />
-                </button>
-              ) : null}
-              {status === "wish" ? null : (
-                <button
-                  type="button"
-                  className="btn-primary head-add"
-                  onClick={checkNow}
-                  disabled={busy || !root || checking !== null}
-                  aria-busy={checking !== null}
-                >
-                  {checking ? `Проверяю ${checking.current} из ${checking.total}` : "Проверить обновления"}
-                  <span className="head-add-circle" aria-hidden="true">
-                    <Icon name="reset" />
-                  </span>
-                </button>
-              )}
+                  <div className="shelf-right">
+                    {searching ? (
+                      <div className="shelf-search-pill">
+                        <button type="button" className="shelf-search-open" title="Открыть поиск" onClick={onOpenSearch}>
+                          <Icon name="search" />
+                          <span className="shelf-search-text">{query.trim()}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="shelf-search-clear"
+                          aria-label="Сбросить поиск"
+                          title="Сбросить поиск"
+                          onClick={onClearSearch}
+                        >
+                          <Icon name="close" />
+                        </button>
+                      </div>
+                    ) : null}
+
+                    <button
+                      type="button"
+                      id="games-filter-btn"
+                      className={"games-filter-btn" + (filtersOpen ? " open" : "") + (filterBadge > 0 ? " active" : "")}
+                      aria-haspopup="dialog"
+                      aria-expanded={filtersOpen}
+                      aria-label={
+                        filterBadge > 0
+                          ? `Фильтры, ${filterBadge} ${pluralizeRu(filterBadge, ["включён", "включены", "включено"])}`
+                          : "Фильтры"
+                      }
+                      onClick={() => setFiltersOpen((current) => !current)}
+                    >
+                      <Icon name="sliders" />
+                      <span>Фильтры</span>
+                      {filterBadge > 0 ? <span className="games-filter-badge">{filterBadge}</span> : null}
+                    </button>
+                  </div>
+                </div>
+
+                {tags.length > 0 ? (
+                  <div className="games-active-tags" role="group" aria-label="Выбранные теги">
+                    {tags.map((name) => {
+                      const row = poolTagRows.find((r) => r.name === name);
+                      return (
+                        <button
+                          key={name}
+                          type="button"
+                          className={"games-active-tag" + (row?.forum ? " forum" : "")}
+                          aria-label={`Убрать тег «${name}»`}
+                          onClick={() => setTags((current) => toggleTag(current, name))}
+                        >
+                          {row?.forum ? <Icon name="globe" className="gtag-globe" /> : null}
+                          <span>{name}</span>
+                          <Icon name="close" className="games-active-tag-x" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                <RateOfferBar games={games} onNotMine={(id) => handleStatus(id, "disliked")} />
+              </div>
             </div>
-          </div>
+          ) : null}
 
           {(root && !rootAvailable) || error || groups.length > 0 ? (
             <div className="games-notes">
@@ -1214,8 +1332,11 @@ export function GamesPage({
                   <span className="band-head">
                     Игры <span className="band-head-count">{shown.length}</span>
                   </span>
+                  {scanning ? <span className="games-scan-note">Ищу игры в папке…</span> : null}
                 </div>
-                {gamesNode}
+                <div key={status} className="games-grid-enter">
+                  {gamesNode}
+                </div>
               </div>
               {bookmarkHits.length > 0 ? (
                 <section className="games-search-col" aria-label="Найденные закладки">
@@ -1253,77 +1374,112 @@ export function GamesPage({
               ) : null}
             </div>
           ) : (
-            gamesNode
+            <div key={status} className="games-grid-enter">
+              {gamesNode}
+            </div>
           )}
         </div>
-        {openGame ? null : (
-          <div className="gdl-stack">
-            {pickedGames.length > 0 ? (
-              <div className="gdl-cap">
-                <button
-                  type="button"
-                  className="gdl-cap-go"
-                  onClick={() => {
-                    const ids = pickedGames.map((game) => game.id);
-                    setPicked(new Set());
-                    addDownloads(ids).catch((err) => setError(userMessage(err)));
-                  }}
-                >
-                  <Icon name="download" />
-                  {downloadButtonLabel(pickedGames.length, selectedWeight(pickedGames, picked))}
-                </button>
-                <button type="button" className="gdl-cap-x" aria-label="Снять выбор" onClick={() => setPicked(new Set())}>
-                  <Icon name="close" />
-                </button>
-              </div>
-            ) : null}
-            <GameDownloads snapshot={downloads} games={games} />
-          </div>
-        )}
-        {openGame ? (
-          <div
-            className={"game-sheet-layer" + (closing ? " closing" : "")}
-            onPointerDown={(e) => {
-              if (e.target === e.currentTarget) closePanel();
-            }}
-          >
-            <div
-              ref={sheetRef}
-              className="game-sheet"
-              role="dialog"
-              aria-modal="true"
-              aria-label={openGame.title}
-              tabIndex={-1}
-              onAnimationEnd={(e) => {
-                if (closing && e.target === e.currentTarget) finishClose();
+        {openGame ? null : pickedGames.length > 0 ? (
+          <div className="gdl-cap">
+            <button
+              type="button"
+              className="gdl-cap-go"
+              onClick={() => {
+                const ids = pickedGames.map((game) => game.id);
+                setPicked(new Set());
+                addDownloads(ids).catch((err) => setError(userMessage(err)));
               }}
             >
-              <GamePanel
-                key={openGame.id}
-                game={openGame}
-                catalog={catalog}
-                pendingImage={coverDrop?.id === openGame.id ? coverDrop.image : undefined}
-                onChanged={reloadLibrary}
-                onError={(err) => setError(userMessage(err))}
-                busy={busy}
-                onStatus={(next) => handleStatus(openGame.id, next)}
-                onSave={(url) => handleSetPage(openGame.id, url)}
-                onOpen={() => handleOpenPage(openGame.id)}
-                onSkip={() => handleSkipVersion(openGame.id)}
-                onClose={closePanel}
-                onDownload={() => {
-                  if (canDownload(openGame)) {
-                    addDownloads([openGame.id]).catch((err) => setError(userMessage(err)));
-                    return;
-                  }
-                  const post = downloadPostIndex(openGame.downloadLinks);
-                  (post >= 0 ? gameOpenDownload(openGame.id, post) : gameOpenPage(openGame.id)).catch((err) =>
-                    setError(userMessage(err)),
-                  );
-                }}
-                onUnpack={root ? () => pickArchive({ id: openGame.id, update: false }) : undefined}
-              />
-            </div>
+              <Icon name="download" />
+              {downloadButtonLabel(pickedGames.length, selectedWeight(pickedGames, picked))}
+            </button>
+            <button type="button" className="gdl-cap-x" aria-label="Снять выбор" onClick={() => setPicked(new Set())}>
+              <Icon name="close" />
+            </button>
+          </div>
+        ) : root ? (
+          <div className="floating-dock" role="toolbar" aria-label="Действия с играми">
+            <button
+              type="button"
+              className="dock-primary"
+              onClick={() => pickArchive()}
+              disabled={importing}
+            >
+              <Icon name="plus" />
+              <span>Добавить</span>
+            </button>
+            {status === "wish" ? null : (
+              <button
+                type="button"
+                className="dock-ghost dock-check"
+                title="Проверить обновления"
+                onClick={checkNow}
+                disabled={busy || checking !== null}
+                aria-busy={checking !== null || checkStarting}
+                data-checking={checking !== null || checkStarting ? "true" : undefined}
+                style={
+                  checking !== null && checking.total > 0
+                    ? ({ "--check-pct": Math.min(1, Math.max(0, checking.current / checking.total)) } as CSSProperties)
+                    : undefined
+                }
+              >
+                <span className="dock-check-fill" aria-hidden="true" />
+                <span className="dock-check-inner">
+                  <Icon name="spark" />
+                  <span>{checking ? `Проверяю ${checking.current} из ${checking.total}` : "Проверить"}</span>
+                </span>
+              </button>
+            )}
+          </div>
+        ) : null}
+        <div className="gdl-stack">
+          <ImportPocket />
+          <GameDownloads snapshot={downloads} games={games} />
+        </div>
+        {openGame ? (
+          <div ref={screenRef} className="game-screen" tabIndex={-1}>
+            <GamePanel
+              key={openGame.id}
+              game={openGame}
+              catalog={catalog}
+              pendingImage={coverDrop?.id === openGame.id ? coverDrop.image : undefined}
+              onChanged={reloadLibrary}
+              onError={(err) => setError(userMessage(err))}
+              busy={busy}
+              running={runs.has(openGame.id)}
+              runStartedAt={runs.get(openGame.id)?.startedAt}
+              onStatus={(next) => handleStatus(openGame.id, next)}
+              onSave={(url) => handleSetPage(openGame.id, url)}
+              onOpen={() => handleOpenPage(openGame.id)}
+              onSkip={() => handleSkipVersion(openGame.id)}
+              onClose={closePanel}
+              onDownload={() => {
+                if (canDownload(openGame)) {
+                  addDownloads([openGame.id]).catch((err) => setError(userMessage(err)));
+                  return;
+                }
+                const post = downloadPostIndex(openGame.downloadLinks);
+                (post >= 0 ? gameOpenDownload(openGame.id, post) : gameOpenPage(openGame.id)).catch((err) =>
+                  setError(userMessage(err)),
+                );
+              }}
+              onUnpack={root ? () => pickArchive({ id: openGame.id, update: false }) : undefined}
+              onLaunch={() => void handleLaunch(openGame.id)}
+              onOpenFolder={
+                openGame.folderPath
+                  ? () => {
+                      revealItemInDir(openGame.folderPath!).catch((err) => setError(userMessage(err)));
+                    }
+                  : undefined
+              }
+              onPickExe={openGame.folderPath !== null ? () => setDialog({ id: openGame.id, kind: "exe" }) : undefined}
+              onNewVersion={() => setPickFor(openGame.id)}
+              onDeleteFolder={openGame.folderPath !== null ? () => setDialog({ id: openGame.id, kind: "folder" }) : undefined}
+              onForget={() => setDialog({ id: openGame.id, kind: "forget" })}
+              onWishRemove={() => void leaveWish(openGame.id, false)}
+              onWishDislike={() => void leaveWish(openGame.id, true)}
+              onFilterTag={filterByTag}
+            />
           </div>
         ) : null}
       </div>
@@ -1365,7 +1521,17 @@ export function GamesPage({
           engineTotal={engineTotal}
           engine={engine}
           onEngine={setEngine}
-          onReset={resetFilters}
+          tagRows={poolTagRows}
+          selectedTags={tags}
+          onToggleTag={(name) => setTags((current) => toggleTag(current, name))}
+          onDictionary={() => {
+            setFiltersOpen(false);
+            setDictOpen(true);
+          }}
+          onReset={() => {
+            resetFilters();
+            setTags([]);
+          }}
           onClose={(restoreFocus) => {
             setFiltersOpen(false);
             if (restoreFocus) document.getElementById("games-filter-btn")?.focus();
@@ -1479,6 +1645,6 @@ export function GamesPage({
           )}
         </Modal>
       ) : null}
-    </div>
+    </>
   );
 }

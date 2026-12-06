@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   createHistory,
   current,
+  previous,
   visit,
   goBack,
   goForward,
@@ -11,6 +12,8 @@ import {
   canGoForward,
   navDirectionOfMouse,
   navDirectionOfKey,
+  sameLocation,
+  type AppLocation,
 } from "./history.ts";
 
 test("visit добавляет переход и двигает указатель", () => {
@@ -70,4 +73,31 @@ test("Alt+стрелки — назад и вперёд, без Alt — ниче
   assert.equal(navDirectionOfKey("ArrowRight", true), "forward");
   assert.equal(navDirectionOfKey("ArrowLeft", false), null);
   assert.equal(navDirectionOfKey("ArrowUp", true), null);
+});
+
+test("единая история AppLocation: закладки, статусы игр и экран игры", () => {
+  const bRoot: AppLocation = { section: "bookmarks", folderId: null };
+  const gAll: AppLocation = { section: "games", status: "all", gameId: null };
+  const gNew: AppLocation = { section: "games", status: "new", gameId: null };
+  const gOpen: AppLocation = { section: "games", status: "new", gameId: 42 };
+
+  let h = createHistory<AppLocation>(bRoot);
+  h = visit(h, gAll, sameLocation);
+  h = visit(h, { section: "games", status: "all", gameId: null }, sameLocation);
+  assert.equal(h.entries.length, 2);
+  h = visit(h, gNew, sameLocation);
+  h = visit(h, gOpen, sameLocation);
+  assert.deepEqual(previous(h), gNew);
+
+  h = goBack(h);
+  assert.deepEqual(current(h), gNew);
+  h = goBack(h);
+  assert.deepEqual(current(h), gAll);
+  h = goBack(h);
+  assert.deepEqual(current(h), bRoot);
+
+  h = goForward(h);
+  h = goForward(h);
+  h = goForward(h);
+  assert.deepEqual(current(h), gOpen);
 });

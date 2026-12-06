@@ -96,6 +96,23 @@ export function pickerRows(catalog: TagRow[], mine: string[], forum: string[], t
   );
 }
 
+export function pickerVisibleRows(
+  catalog: TagRow[],
+  mine: string[],
+  forum: string[],
+  query: string,
+  top?: string[],
+): TagRow[] {
+  const rows = pickerRows(catalog, mine, forum, top);
+  const needle = query.trim().toLowerCase();
+  if (needle === "") return rows.filter((row) => mine.includes(row.name) || forum.includes(row.name));
+  return rows.filter(
+    (row) =>
+      row.name.toLowerCase().includes(needle) &&
+      (mine.includes(row.name) || forum.includes(row.name) || !row.forum),
+  );
+}
+
 export function findTagName(rows: TagRow[], text: string): string | null {
   const key = text.trim().toLowerCase();
   if (key === "") return null;

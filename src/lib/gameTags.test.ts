@@ -7,6 +7,7 @@ import {
   keepPresentTags,
   matchesNeedle,
   pickerRows,
+  pickerVisibleRows,
   tagRows,
   tagsSummary,
   toggleTag,
@@ -100,6 +101,50 @@ test("search_finds_title_or_note_ignoring_case", () => {
   assert.equal(matchesNeedle(item, "лет"), true);
   assert.equal(matchesNeedle(item, "saves"), true);
   assert.equal(matchesNeedle(item, "зима"), false);
+});
+
+test("picker_without_a_query_lists_only_this_game_tags", () => {
+  const catalog: TagRow[] = [
+    { name: "гринд", count: 7, forum: false },
+    { name: "sandbox", count: 41, forum: true },
+    { name: "сайд-файтер", count: 4, forum: false },
+    { name: "чужая игра", count: 12, forum: false },
+  ];
+  const rows = pickerVisibleRows(catalog, ["сайд-файтер", "новый"], ["sandbox"], "");
+  assert.deepEqual(
+    rows.map((row) => row.name).sort(),
+    ["sandbox", "новый", "сайд-файтер"].sort(),
+  );
+});
+
+test("picker_search_looks_through_the_whole_catalog", () => {
+  const catalog: TagRow[] = [
+    { name: "гринд", count: 7, forum: false },
+    { name: "sandbox", count: 41, forum: true },
+    { name: "чужая игра", count: 12, forum: false },
+  ];
+  const rows = pickerVisibleRows(catalog, ["sandbox"], ["sandbox"], "игр");
+  assert.deepEqual(
+    rows.map((row) => row.name),
+    ["чужая игра"],
+  );
+});
+
+test("picker_search_hides_forum_tags_of_other_games", () => {
+  const catalog: TagRow[] = [
+    { name: "corruption", count: 40, forum: true },
+    { name: "коррупция", count: 2, forum: false },
+  ];
+  const rows = pickerVisibleRows(catalog, [], [], "corr");
+  assert.deepEqual(
+    rows.map((row) => row.name),
+    [],
+  );
+  const own = pickerVisibleRows(catalog, ["corruption"], [], "corr");
+  assert.deepEqual(
+    own.map((row) => row.name),
+    ["corruption"],
+  );
 });
 
 test("picker_puts_checked_first_and_adds_new_names", () => {

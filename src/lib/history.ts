@@ -11,9 +11,30 @@ export function current<T>(h: NavHistory<T>): T {
   return h.entries[h.index];
 }
 
-export function visit<T>(h: NavHistory<T>, id: T): NavHistory<T> {
-  if (current(h) === id) return h;
+export function visit<T>(h: NavHistory<T>, id: T, same: (a: T, b: T) => boolean = Object.is): NavHistory<T> {
+  if (same(current(h), id)) return h;
   return { entries: [...h.entries.slice(0, h.index + 1), id], index: h.index + 1 };
+}
+
+export function previous<T>(h: NavHistory<T>): T | undefined {
+  return h.index > 0 ? h.entries[h.index - 1] : undefined;
+}
+
+export type GameStatusFilter = "all" | "wish" | "new" | "playing" | "finished" | "disliked" | "gone";
+
+export type AppLocation =
+  | { section: "bookmarks"; folderId: number | null }
+  | { section: "games"; status: GameStatusFilter; gameId: number | null };
+
+export function sameLocation(a: AppLocation, b: AppLocation): boolean {
+  if (a.section !== b.section) return false;
+  if (a.section === "bookmarks" && b.section === "bookmarks") {
+    return a.folderId === b.folderId;
+  }
+  if (a.section === "games" && b.section === "games") {
+    return a.status === b.status && a.gameId === b.gameId;
+  }
+  return false;
 }
 
 export function canGoBack<T>(h: NavHistory<T>): boolean {

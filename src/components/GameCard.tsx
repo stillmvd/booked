@@ -8,7 +8,6 @@ import { finishedLabel, PLAY_CHIP_SECS, playTime, wantsRating } from "../lib/gam
 import { devStatusLabel, formatSiteStamp, formatSize, runLabel, showsUpdateMark, STATUS_LABELS, updateLabel, withV } from "../lib/gameFormat";
 import type { Rect } from "../lib/menuPosition";
 import type { Game, GameRunPhase } from "../lib/types";
-import { SplitName } from "./Highlighted";
 import { Icon } from "./Icon";
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -321,7 +320,7 @@ export const GameCard = memo(function GameCard({
 
       <span className={"game-cover" + (cover ? "" : " letter")}>
         {cover ? (
-          <img src={cover} alt="" style={coverStyle(game.imageX, game.imageY, game.imageZoom)} onError={() => {
+          <img src={cover} alt="" decoding="async" style={coverStyle(game.imageX, game.imageY, game.imageZoom)} onError={() => {
               forgetThumb(segments);
               setFailedSrc(cover);
             }}
@@ -408,7 +407,7 @@ export const GameCard = memo(function GameCard({
       <div className="game-pocket">
         <div className="game-card-body">
           <span className="game-title" id={`${baseId}-title`}>
-            <SplitName text={game.title} />
+            {game.title}
           </span>
           {hasTags ? (
             <TagLine id={`${baseId}-tags`} tags={game.tags} forum={game.forumTags} onSelect={openOrPick} />

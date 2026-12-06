@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -23,7 +22,7 @@ import {
   viewState,
 } from "./lib/api";
 import { showsUpdateMark } from "./lib/gameFormat";
-import { loadGames, publishGames, subscribeGames } from "./lib/gamesStore";
+import { gamesSnapshot, loadGames, publishGames, subscribeGames } from "./lib/gamesStore";
 import { useRateAsks } from "./lib/rateAsk";
 import { keepIfSame, reuseById } from "./lib/reuse";
 import type {
@@ -51,8 +50,18 @@ import type {
 import { NO_LINK_HINT } from "./lib/clipboard";
 import { isDescendantOrSelf } from "./lib/folderTree";
 import type { MoveActive } from "./lib/folderTree";
-import { createHistory, current, goBack, goForward, navDirectionOfKey, navDirectionOfMouse, visit } from "./lib/history";
-import type { NavDirection } from "./lib/history";
+import {
+  createHistory,
+  current,
+  goBack,
+  goForward,
+  navDirectionOfKey,
+  navDirectionOfMouse,
+  previous,
+  sameLocation,
+  visit,
+} from "./lib/history";
+import type { AppLocation, GameStatusFilter, NavDirection } from "./lib/history";
 import { reorderIds } from "./lib/insertion";
 import type { ImagePick } from "./lib/imageSource";
 import { itemDomId, resolveItemTarget } from "./lib/itemDomId";
@@ -75,6 +84,7 @@ import { SEARCH_PAGE } from "./lib/searchSummary";
 import { matchGames } from "./lib/foundGames";
 import { sortBookmarks, sortFolders } from "./lib/sortRows";
 import { BookmarkForm } from "./components/BookmarkForm";
+import { BookmarksShelf } from "./components/BookmarksShelf";
 import { BrowserIcon } from "./components/BrowserIcon";
 import { ClipboardAddButton } from "./components/ClipboardAddButton";
 import { HintToast } from "./components/HintToast";
@@ -86,7 +96,6 @@ import { DbErrorScreen } from "./components/DbErrorScreen";
 import { DeleteToast } from "./components/DeleteToast";
 import { FolderDeleteDialog } from "./components/FolderDeleteDialog";
 import { FolderForm } from "./components/FolderForm";
-import { FolderTree } from "./components/FolderTree";
 import { FoundGames } from "./components/FoundGames";
 import { GamesPage } from "./components/GamesPage";
 import { TagEditorDialog } from "./components/TagEditorDialog";
@@ -106,12 +115,11 @@ import { SearchField } from "./components/SearchField";
 import { SettingsModal } from "./components/SettingsModal";
 import { UpdateToast } from "@stillmvd/tauri-ship";
 import { Showcase } from "./components/Showcase";
-import { TagFilterBar } from "./components/TagFilterBar";
 import { Titlebar } from "./components/Titlebar";
 
 const EDITABLE_SELECTOR = "input, textarea, [contenteditable='true']";
 const SEARCH_DEBOUNCE_MS = 180;
-const SIDE_COLLAPSED_KEY = "booked.side.collapsed";
+const FOCUS_RELOAD_GAP_MS = 1500;
 
 interface ContextMenuState {
   groups: MenuGroup[];
@@ -249,8 +257,11 @@ function App() {
     null,
   );
   const [tree, setTree] = useState<FolderTreeData>({ nodes: [], rootBookmarkCount: 0 });
-  const [sideCollapsed, setSideCollapsed] = useState(() => readStored(SIDE_COLLAPSED_KEY, false));
   const [searchFocusTick, setSearchFocusTick] = useState(0);
+  const [searchOverlayOpen, setSearchOverlayOpen] = useState(false);
+  const searchOverlayOpenRef = useRef(searchOverlayOpen);
+  searchOverlayOpenRef.current = searchOverlayOpen;
+  const searchOverlayRef = useRef<HTMLDivElement>(null);
   const [deleteToasts, setDeleteToasts] = useState<DeleteToastEntry[]>([]);
   const [missingToasts, setMissingToasts] = useState<MissingToastEntry[]>([]);
   const [moveToasts, setMoveToasts] = useState<MoveToastEntry[]>([]);
@@ -285,13 +296,21 @@ function App() {
   } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [section, setSection] = useState<"bookmarks" | "games">("bookmarks");
-  const [gamesAll, setGamesAll] = useState<Game[]>([]);
+  const [gamesStatus, setGamesStatus] = useState<GameStatusFilter>("all");
+  const [openGameId, setOpenGameId] = useState<number | null>(null);
+  const [gamesAll, setGamesAll] = useState<Game[]>(() => gamesSnapshot()?.games ?? []);
   const [highlightGameId, setHighlightGameId] = useState<number | null>(null);
   const gamesWaiting = gamesAll.filter((game) => showsUpdateMark(game) && game.folderPath !== null).length;
 
   useEffect(() => {
     const unsubscribe = subscribeGames((library) => setGamesAll(library.games));
-    loadGames().catch(() => {});
+    loadGames()
+      .catch(() => undefined)
+      .finally(() => {
+        gamesCheck(false)
+          .then(publishGames)
+          .catch((err) => console.error(err));
+      });
     return unsubscribe;
   }, []);
 
@@ -310,15 +329,42 @@ function App() {
   contextMenuRef.current = contextMenu;
   const currentFolderIdRef = useRef(currentFolderId);
   currentFolderIdRef.current = currentFolderId;
-  const historyRef = useRef(createHistory<number | null>(currentFolderId));
+  const historyRef = useRef(
+    createHistory<AppLocation>(
+      section === "games"
+        ? { section: "games", status: gamesStatus, gameId: openGameId }
+        : { section: "bookmarks", folderId: currentFolderId },
+    ),
+  );
   useEffect(() => {
-    historyRef.current = visit(historyRef.current, currentFolderId);
-  }, [currentFolderId]);
+    const loc: AppLocation =
+      section === "games"
+        ? { section: "games", status: gamesStatus, gameId: openGameId }
+        : { section: "bookmarks", folderId: currentFolderId };
+    historyRef.current = visit(historyRef.current, loc, sameLocation);
+  }, [section, currentFolderId, gamesStatus, openGameId]);
+  function applyLocation(loc: AppLocation) {
+    setSection(loc.section);
+    if (loc.section === "bookmarks") {
+      setCurrentFolderId(loc.folderId);
+    } else {
+      setGamesStatus(loc.status);
+      setOpenGameId(loc.gameId);
+    }
+  }
   function navigateHistory(direction: NavDirection) {
     const next = direction === "back" ? goBack(historyRef.current) : goForward(historyRef.current);
     if (next === historyRef.current) return;
     historyRef.current = next;
-    setCurrentFolderId(current(next));
+    applyLocation(current(next));
+  }
+  function closeGameToCatalog() {
+    const prev = previous(historyRef.current);
+    if (prev && prev.section === "games" && prev.status === gamesStatus && prev.gameId === null) {
+      navigateHistory("back");
+      return;
+    }
+    setOpenGameId(null);
   }
   const navigateHistoryRef = useRef(navigateHistory);
   navigateHistoryRef.current = navigateHistory;
@@ -337,6 +383,7 @@ function App() {
   const searchGenerationRef = useRef(0);
   const bookmarkPoolRef = useRef<Bookmark[]>([]);
   const livenessQueuePausedRef = useRef(false);
+  const lastFocusReloadRef = useRef(0);
   const navigateToDuplicateRef = useRef<(hit: NavTarget) => void>(() => {});
   navigateToDuplicateRef.current = navigateToDuplicate;
   const isSearching = searchText.trim() !== "" || selectedTags.length > 0;
@@ -365,16 +412,17 @@ function App() {
   }
 
   useEffect(() => {
-    writeStored(SIDE_COLLAPSED_KEY, sideCollapsed);
-  }, [sideCollapsed]);
-
-  useEffect(() => {
-    if (searchFocusTick === 0) return;
-    document.querySelector<HTMLInputElement>(".search-field-input")?.focus();
-  }, [searchFocusTick]);
+    if (!searchOverlayOpen) return;
+    const frame = requestAnimationFrame(() => {
+      const input = searchOverlayRef.current?.querySelector<HTMLInputElement>(".search-field-input");
+      input?.focus();
+      input?.select();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [searchOverlayOpen, searchFocusTick]);
 
   function focusSearch() {
-    setSideCollapsed(false);
+    setSearchOverlayOpen(true);
     setSearchFocusTick((t) => t + 1);
   }
 
@@ -399,12 +447,6 @@ function App() {
       setPrivateImages((current) => (current === next ? !next : current));
     });
   }
-
-  useEffect(() => {
-    gamesCheck(false)
-      .then(publishGames)
-      .catch((err) => console.error(err));
-  }, []);
 
   useEffect(() => {
     dbStatus().then(setDbState);
@@ -525,9 +567,23 @@ function App() {
     setLinksPopover(null);
   }, [currentFolderId, section]);
 
-  const modalOpen = paletteOpen || settingsOpen || creating || creatingBookmark || editingFolder !== null || editingBookmark !== null;
+  const modalOpen =
+    paletteOpen ||
+    settingsOpen ||
+    creating ||
+    creatingBookmark ||
+    editingFolder !== null ||
+    editingBookmark !== null ||
+    deletingFolder !== null ||
+    importPath !== null ||
+    tagEditor !== null ||
+    closeAskOpen ||
+    moveDialog !== null;
   useEffect(() => {
-    if (modalOpen) setLinksPopover(null);
+    if (modalOpen) {
+      setLinksPopover(null);
+      setSearchOverlayOpen(false);
+    }
   }, [modalOpen]);
 
   const popoverBookmark = linksPopover
@@ -552,6 +608,11 @@ function App() {
 
       if (e.key === "Escape") {
         if (modalOpen) return;
+        if (searchOverlayOpenRef.current) {
+          e.preventDefault();
+          setSearchOverlayOpen(false);
+          return;
+        }
         if (selectionRef.current.ids.size === 0) return;
         e.preventDefault();
         setSelection(EMPTY_SELECTION);
@@ -714,6 +775,10 @@ function App() {
         });
       }
     }
+    function preventNavMouse(e: MouseEvent) {
+      if (!navDirectionOfMouse(e.button)) return;
+      e.preventDefault();
+    }
     function handleGlobalMouseUp(e: MouseEvent) {
       const direction = navDirectionOfMouse(e.button);
       if (!direction) return;
@@ -722,10 +787,14 @@ function App() {
       navigateHistoryRef.current(direction);
     }
     window.addEventListener("keydown", handleGlobalKeyDown);
-    window.addEventListener("mouseup", handleGlobalMouseUp);
+    window.addEventListener("mousedown", preventNavMouse, true);
+    window.addEventListener("auxclick", preventNavMouse, true);
+    window.addEventListener("mouseup", handleGlobalMouseUp, true);
     return () => {
       window.removeEventListener("keydown", handleGlobalKeyDown);
-      window.removeEventListener("mouseup", handleGlobalMouseUp);
+      window.removeEventListener("mousedown", preventNavMouse, true);
+      window.removeEventListener("auxclick", preventNavMouse, true);
+      window.removeEventListener("mouseup", handleGlobalMouseUp, true);
     };
   }, []);
 
@@ -1022,7 +1091,10 @@ function App() {
       .onFocusChanged(({ payload: focused }) => {
         if (!focused) return;
         livenessQueuePausedRef.current = false;
-        if (dbOkRef.current) reload(currentFolderIdRef.current, true);
+        const now = Date.now();
+        if (!dbOkRef.current || now - lastFocusReloadRef.current < FOCUS_RELOAD_GAP_MS) return;
+        lastFocusReloadRef.current = now;
+        reload(currentFolderIdRef.current, true);
       })
       .then((fn) => {
         unlisten = fn;
@@ -1467,28 +1539,45 @@ function App() {
   const activeBookmarks = isSearching ? searchResults : visibleBookmarks;
   bookmarkPoolRef.current = activeBookmarks;
   activeFoldersRef.current = activeFolders;
-  const firstResultId =
-    activeFolders.length > 0
-      ? itemDomId("folder", activeFolders[0].id)
-      : activeBookmarks.length > 0
-        ? itemDomId("bookmark", activeBookmarks[0].id)
-        : null;
-  const firstBookmark = activeBookmarks[0] ?? null;
   const treeNodes = tree.nodes.filter((n) => !pendingDeleteKeys.has(`folder:${n.id}`));
   const treeTotal = treeNodes.reduce((sum, n) => sum + n.bookmarkCount, tree.rootBookmarkCount);
 
   if (dbState === null) {
     return (
-      <div className="app">
-        <Titlebar onOpenSettings={() => {}} />
+      <div className="app" data-section={section}>
+        <div className="arena-ambient" aria-hidden="true" />
+        <Titlebar
+          section={section}
+          onSelectSection={setSection}
+          bookmarksCount={0}
+          gamesCount={0}
+          gamesWaiting={0}
+          searchActive={false}
+          onOpenSearch={() => {}}
+          privateImages={privateImages}
+          onTogglePrivate={() => {}}
+          onOpenSettings={() => {}}
+        />
       </div>
     );
   }
 
   if (!dbState.ok) {
     return (
-      <div className="app">
-        <Titlebar onOpenSettings={() => setSettingsOpen(true)} />
+      <div className="app" data-section={section}>
+        <div className="arena-ambient" aria-hidden="true" />
+        <Titlebar
+          section={section}
+          onSelectSection={() => {}}
+          bookmarksCount={0}
+          gamesCount={0}
+          gamesWaiting={0}
+          searchActive={false}
+          onOpenSearch={() => {}}
+          privateImages={privateImages}
+          onTogglePrivate={togglePrivateImages}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
         <DbErrorScreen
           path={dbState.path ?? ""}
           message={dbState.message ?? ""}
@@ -1505,176 +1594,57 @@ function App() {
     setHighlightGameId(id);
   }
 
-  const privateImagesButton = (
-    <button
-      type="button"
-      className="icon-btn private-images-toggle"
-      aria-label="Размывать картинки"
-      aria-pressed={privateImages}
-      title={privateImages ? "Показать картинки" : "Размыть картинки"}
-      onClick={togglePrivateImages}
-    >
-      <Icon name={privateImages ? "eye-off" : "eye"} />
-    </button>
-  );
-
-  const sidebarWith = (extra: ReactNode) => (
-        <aside className={"side" + (sideCollapsed ? " collapsed" : "")}>
-          <div className="side-head">
-            {sideCollapsed ? (
-              <>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label="Развернуть панель"
-                  title="Развернуть панель"
-                  aria-expanded={false}
-                  onClick={() => setSideCollapsed(false)}
-                >
-                  <Icon name="sidebar" />
-                </button>
-                <button type="button" className="icon-btn" aria-label="Поиск" title="Поиск" onClick={focusSearch}>
-                  <Icon name="search" />
-                </button>
-                {privateImagesButton}
-              </>
-            ) : (
-              <>
-                <SearchField
-                  value={searchText}
-                  onChange={setSearchText}
-                  firstResultId={firstResultId}
-                  firstBookmark={firstBookmark}
-                  hasSelectedTags={selectedTags.length > 0}
-                  onClearTags={clearTags}
-                  onOpenBookmark={openBookmark}
-                  onNavigateToFolder={navigateToDuplicate}
-                />
-                <div className="side-tools">
-                  {privateImagesButton}
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    aria-label="Свернуть панель"
-                    title="Свернуть панель"
-                    aria-expanded={true}
-                    onClick={() => setSideCollapsed(true)}
-                  >
-                    <Icon name="sidebar" />
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-          {sideCollapsed && (
-            <div className="side-rail-sections" role="group" aria-label="Разделы">
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="Закладки"
-                title="Закладки"
-                aria-current={section === "bookmarks"}
-                onClick={() => setSection("bookmarks")}
-              >
-                <Icon name="bookmark" />
-              </button>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label={gamesWaiting > 0 ? `Игры, новых: ${gamesWaiting}` : "Игры"}
-                title="Игры"
-                aria-current={section === "games"}
-                onClick={() => setSection("games")}
-              >
-                <Icon name="gamepad" />
-              </button>
-            </div>
-          )}
-          {!sideCollapsed && (
-            <div className="side-sections" role="group" aria-label="Разделы">
-              <button
-                type="button"
-                className={"side-section" + (section === "bookmarks" ? " active" : "")}
-                aria-current={section === "bookmarks"}
-                onClick={() => setSection("bookmarks")}
-              >
-                <Icon name="bookmark" className="side-section-icon" />
-                Закладки
-              </button>
-              <button
-                type="button"
-                className={"side-section" + (section === "games" ? " active" : "")}
-                aria-current={section === "games"}
-                onClick={() => setSection("games")}
-              >
-                <Icon name="gamepad" className="side-section-icon" />
-                Игры
-                {gamesWaiting > 0 ? <span className="side-section-count">{gamesWaiting}</span> : null}
-              </button>
-            </div>
-          )}
-          {!sideCollapsed && extra}
-        </aside>
-  );
-
   return (
-    <div className="app">
-      <Titlebar onOpenSettings={() => setSettingsOpen(true)} />
+    <div className="app" data-section={section}>
+      <div className="arena-ambient" aria-hidden="true" />
+      <Titlebar
+        section={section}
+        onSelectSection={setSection}
+        bookmarksCount={treeTotal}
+        gamesCount={gamesAll.length}
+        gamesWaiting={gamesWaiting}
+        searchActive={searchOverlayOpen || searchText.trim() !== ""}
+        onOpenSearch={() => setSearchOverlayOpen((open) => !open)}
+        privateImages={privateImages}
+        onTogglePrivate={togglePrivateImages}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
       <UpdateToast lang="ru" />
       {section === "games" ? (
         <GamesPage
-          sidebar={sidebarWith}
           query={debouncedSearchText}
           bookmarkHits={searchResults}
           highlightId={highlightGameId}
+          onHighlightConsumed={() => setHighlightGameId(null)}
+          status={gamesStatus}
+          onStatusChange={setGamesStatus}
+          openId={openGameId}
+          onOpenIdChange={setOpenGameId}
+          onCloseGame={closeGameToCatalog}
           onOpenBookmark={openBookmark}
           onGoToBookmarks={() => setSection("bookmarks")}
+          onOpenSearch={() => setSearchOverlayOpen(true)}
+          onClearSearch={() => setSearchText("")}
         />
       ) : (
       <Showcase
-        sidebar={sidebarWith(
-          <>
-            <FolderTree
-              nodes={treeNodes}
-              totalCount={treeTotal}
-              currentFolderId={currentFolderId}
-              onOpenFolder={setCurrentFolderId}
-              onNodeMenu={openTreeNodeMenu}
-            />
-            <ImportPocket />
-          </>,
-        )}
         head={(modeSwitch) => (
           <div className="app-head app-head-showcase">
-            <div className="acts">
-              <button type="button" className="btn-primary head-add" onClick={() => openCreateBookmark(currentFolderId)}>
-                Добавить
-                <span className="head-add-circle" aria-hidden="true">
-                  <Icon name="plus" />
-                </span>
-              </button>
-              <button
-                type="button"
-                className="icon-btn head-round-btn"
-                aria-label="Новая папка"
-                title="Новая папка"
-                onClick={() => openCreateFolder(currentFolderId)}
-              >
-                <Icon name="folder-plus" />
-              </button>
-              <ClipboardAddButton
-                className="icon-btn head-round-btn"
-                onAdd={openQuickCreate}
-                onNoLink={(text) => setHintToast({ key: Date.now(), text })}
-              />
-            </div>
-            <div className="app-head-view">{modeSwitch}</div>
-
-            <TagFilterBar
+            <BookmarksShelf
+              treeNodes={treeNodes}
+              treeTotal={treeTotal}
+              currentFolderId={currentFolderId}
+              crumbs={crumbs}
+              onSelectFolder={setCurrentFolderId}
+              onFolderMenu={openTreeNodeMenu}
+              searchText={searchText}
+              onClearSearch={() => setSearchText("")}
+              onOpenSearch={() => setSearchOverlayOpen(true)}
               tagCounts={tagCounts}
               selectedTags={selectedTags}
               onToggleTag={toggleTag}
               onClearTags={clearTags}
+              modeSwitch={modeSwitch}
             />
 
             {hotkeyState && !hotkeyState.registered ? (
@@ -1733,6 +1703,78 @@ function App() {
         onMoveSelection={openMoveDialogForSelection}
         onDeleteSelection={handleDeleteSelection}
       />
+      )}
+
+      {section === "bookmarks" && selection.ids.size === 0 ? (
+        <div className="floating-dock" role="toolbar" aria-label="Действия с закладками">
+          <button
+            type="button"
+            className="dock-primary"
+            onClick={() => openCreateBookmark(currentFolderId)}
+          >
+            <Icon name="plus" />
+            <span>Добавить</span>
+          </button>
+          <ClipboardAddButton
+            className="dock-ghost"
+            label="Из буфера"
+            onAdd={openQuickCreate}
+            onNoLink={(text) => setHintToast({ key: Date.now(), text })}
+          />
+          <button
+            type="button"
+            className="dock-ghost"
+            onClick={() => openCreateFolder(currentFolderId)}
+          >
+            <Icon name="folder-plus" />
+            <span>Новая папка</span>
+          </button>
+        </div>
+      ) : null}
+
+      {section === "bookmarks" ? (
+        <div className="import-float">
+          <ImportPocket />
+        </div>
+      ) : null}
+
+      {searchOverlayOpen && (
+        <div
+          className="search-overlay"
+          onPointerDown={(e) => {
+            if (e.target === e.currentTarget) setSearchOverlayOpen(false);
+          }}
+        >
+          <div
+            ref={searchOverlayRef}
+            className="search-overlay-card"
+            role="dialog"
+            aria-label="Поиск"
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && e.target instanceof HTMLInputElement) {
+                e.preventDefault();
+                setSearchOverlayOpen(false);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                if (searchText.trim() !== "") {
+                  setSearchText("");
+                } else {
+                  setSearchOverlayOpen(false);
+                }
+              }
+            }}
+          >
+            <SearchField
+              value={searchText}
+              onChange={setSearchText}
+              hasSelectedTags={selectedTags.length > 0}
+              onClearTags={clearTags}
+            />
+          </div>
+        </div>
       )}
 
       <div className="delete-toast-stack">

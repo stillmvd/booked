@@ -1,8 +1,7 @@
-import { useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { findTagName, pickerRows } from "../lib/gameTags";
 import type { TagRow } from "../lib/gameTags";
-import { pluralizeRu } from "../lib/pluralizeRu";
 import { Icon } from "./Icon";
 
 interface GameTagPickerProps {
@@ -10,55 +9,90 @@ interface GameTagPickerProps {
   mine: string[];
   forum: string[];
   onChange: (mine: string[]) => void;
+  onFilter?: (name: string) => void;
 }
 
 const CREATE = "\u0000create";
+const POP_LIMIT = 12;
 
-export function GameTagPicker({ catalog, mine, forum, onChange }: GameTagPickerProps) {
+export function GameTagPicker({ catalog, mine, forum, onChange, onFilter }: GameTagPickerProps) {
   const baseId = useId();
-  const listRef = useRef<HTMLDivElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const addBtnRef = useRef<HTMLButtonElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState<string | null>(null);
 
-  const [top, setTop] = useState(() => [...mine, ...forum]);
+  const ownTags = useMemo(() => mine.filter((name) => !forum.includes(name)), [mine, forum]);
+  const allRows = useMemo(() => pickerRows(catalog, mine, forum), [catalog, mine, forum]);
+  const available = useMemo(
+    () => allRows.filter((row) => !mine.includes(row.name) && !forum.includes(row.name) && !row.forum),
+    [allRows, mine, forum],
+  );
 
-  const rows = useMemo(() => {
-    const all = pickerRows(catalog, mine, forum, top);
-    return [...all.filter((row) => row.forum), ...all.filter((row) => !row.forum)];
-  }, [catalog, mine, forum, top]);
-  const needle = query.trim().toLowerCase();
-  const visible = needle === "" ? rows : rows.filter((row) => row.name.toLowerCase().includes(needle));
-  const exact = findTagName(rows, query);
+  const trimmed = query.trim();
+  const needle = trimmed.toLowerCase();
+  const suggestions = useMemo(() => {
+    if (needle === "") return available.slice(0, POP_LIMIT);
+    return available.filter((row) => row.name.toLowerCase().includes(needle));
+  }, [available, needle]);
+
+  const exact = findTagName(allRows, query);
   const canCreate = needle !== "" && exact === null;
-  const keys = [...visible.map((row) => row.name), ...(canCreate ? [CREATE] : [])];
+  const keys = [...suggestions.map((row) => row.name), ...(canCreate ? [CREATE] : [])];
   const current = active !== null && keys.includes(active) ? active : null;
-  const owned = mine.length + forum.filter((name) => !mine.includes(name)).length;
-  const forumRows = visible.filter((row) => row.forum);
-  const ownRows = visible.filter((row) => !row.forum);
-  const colsFor = (n: number) => Math.min(3, Math.max(1, Math.ceil(n / 4)));
 
-  function isLocked(name: string) {
-    if (mine.includes(name)) return false;
-    return forum.includes(name) || rows.some((row) => row.name === name && row.forum);
+  function closePop(restoreFocus: boolean) {
+    setOpen(false);
+    setQuery("");
+    setActive(null);
+    if (restoreFocus) requestAnimationFrame(() => addBtnRef.current?.focus());
   }
 
-  function toggle(name: string) {
-    if (isLocked(name)) return;
-    onChange(mine.includes(name) ? mine.filter((item) => item !== name) : [...mine, name]);
+  useEffect(() => {
+    if (!open) return;
+    const frame = requestAnimationFrame(() => inputRef.current?.focus());
+
+    function handlePointerDown(e: PointerEvent) {
+      if (wrapRef.current?.contains(e.target as Node)) return;
+      closePop(false);
+    }
+
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      closePop(true);
+    }
+
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      window.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [open]);
+
+  function add(name: string) {
+    if (!mine.includes(name) && !forum.includes(name)) {
+      onChange([...mine, name]);
+    }
+    closePop(true);
+  }
+
+  function remove(name: string) {
+    onChange(mine.filter((item) => item !== name));
   }
 
   function create() {
-    const name = query.trim();
-    if (name === "") return;
-    if (!mine.includes(name)) onChange([...mine, name]);
-    if (!rows.some((row) => row.name === name)) setTop((names) => [...names, name]);
-    setQuery("");
-    setActive(null);
+    if (!canCreate) return;
+    add(trimmed);
   }
 
-  function activate(key: string) {
-    if (key === CREATE) create();
-    else toggle(key);
+  function optionId(key: string) {
+    return `${baseId}-${key === CREATE ? "create" : keys.indexOf(key)}`;
   }
 
   function move(step: number) {
@@ -69,11 +103,7 @@ export function GameTagPicker({ catalog, mine, forum, onChange }: GameTagPickerP
     requestAnimationFrame(() => document.getElementById(optionId(key))?.scrollIntoView({ block: "nearest" }));
   }
 
-  function optionId(key: string) {
-    return `${baseId}-${key === CREATE ? "create" : keys.indexOf(key)}`;
-  }
-
-  function onKeyDown(e: React.KeyboardEvent) {
+  function onInputKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
     if (e.key === "ArrowDown") {
       e.preventDefault();
       move(1);
@@ -82,113 +112,126 @@ export function GameTagPicker({ catalog, mine, forum, onChange }: GameTagPickerP
       move(-1);
     } else if (e.key === "Enter") {
       e.preventDefault();
-      if (current !== null) activate(current);
-      else if (exact !== null) toggle(exact);
+      if (current === CREATE) create();
+      else if (current !== null) add(current);
+      else if (exact !== null && available.some((row) => row.name === exact)) add(exact);
       else if (canCreate) create();
-    } else if (e.key === "Escape" && query !== "") {
+    } else if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
-      e.nativeEvent.stopImmediatePropagation();
-      setQuery("");
+      closePop(true);
     }
   }
 
   return (
     <div className="gtag-picker">
-      <div className="gtag-find">
-        <Icon name="tag" />
-        <input
-          role="combobox"
-          aria-expanded="true"
-          aria-controls={`${baseId}-list`}
-          aria-activedescendant={current !== null ? optionId(current) : undefined}
-          aria-label="Найти или создать тег"
-          placeholder="Найти или создать тег"
-          value={query}
-          onChange={(e) => {
-            setQuery(e.target.value);
-            setActive(null);
-          }}
-          onKeyDown={onKeyDown}
-        />
-        <span className="gtag-total">
-          {owned === 0 ? "Нет тегов" : `${owned} ${pluralizeRu(owned, ["тег", "тега", "тегов"])}`}
-        </span>
-      </div>
-      <div
-        ref={listRef}
-        className="gtag-groups"
-        id={`${baseId}-list`}
-        role="listbox"
-        aria-multiselectable="true"
-        aria-label="Теги игры"
-      >
-        {forumRows.length > 0 ? (
-          <div className="gtag-group" role="group" aria-labelledby={`${baseId}-forum`}>
-            <span className="gtag-group-label" id={`${baseId}-forum`}>
-              С форума
+      <div className="gtag-chips" role="group" aria-label="Теги игры">
+        {forum.map((name) => (
+          <button
+            key={name}
+            type="button"
+            className="gtag-chip forum"
+            title={onFilter ? `Показать игры с тегом «${name}»` : undefined}
+            onClick={() => onFilter?.(name)}
+          >
+            <span className="gtag-chip-icon">
+              <Icon name="globe" />
             </span>
-            <div className="gtag-list" data-cols={colsFor(forumRows.length)}>
-              {forumRows.map(option)}
+            <span className="gtag-chip-name">{name}</span>
+          </button>
+        ))}
+
+        {ownTags.map((name) => (
+          <span key={name} className="gtag-chip own">
+            <button
+              type="button"
+              className="gtag-chip-label"
+              title={onFilter ? `Показать игры с тегом «${name}»` : undefined}
+              onClick={() => onFilter?.(name)}
+            >
+              {name}
+            </button>
+            <button
+              type="button"
+              className="gtag-chip-x"
+              aria-label={`Убрать тег «${name}»`}
+              title="Убрать тег"
+              onClick={() => remove(name)}
+            >
+              <Icon name="close" />
+            </button>
+          </span>
+        ))}
+
+        <div ref={wrapRef} className="gtag-add-wrap">
+          <button
+            ref={addBtnRef}
+            type="button"
+            className="gtag-add-btn"
+            aria-expanded={open}
+            aria-haspopup="dialog"
+            onClick={() => {
+              if (open) closePop(false);
+              else setOpen(true);
+            }}
+          >
+            <Icon name="plus" />
+            <span>Тег</span>
+          </button>
+
+          {open ? (
+            <div className="pop-island gtag-add-pop" role="dialog" aria-label="Добавить тег">
+              <input
+                ref={inputRef}
+                type="text"
+                className="gtag-pop-input"
+                aria-label="Найти или создать тег"
+                aria-activedescendant={current !== null ? optionId(current) : undefined}
+                placeholder="Найти или создать тег"
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  setActive(null);
+                }}
+                onKeyDown={onInputKeyDown}
+              />
+              {suggestions.length > 0 || canCreate ? (
+                <div className="gtag-pop-list" role="listbox" aria-label="Подходящие теги">
+                  {canCreate ? (
+                    <button
+                      type="button"
+                      id={optionId(CREATE)}
+                      role="option"
+                      aria-selected={current === CREATE}
+                      className={"pop-row" + (current === CREATE ? " active" : "")}
+                      onClick={create}
+                    >
+                      <Icon name="plus" />
+                      <span>Создать «{trimmed}»</span>
+                    </button>
+                  ) : null}
+                  {suggestions.map((row) => (
+                    <button
+                      key={row.name}
+                      type="button"
+                      id={optionId(row.name)}
+                      role="option"
+                      aria-selected={current === row.name}
+                      className={"pop-row" + (current === row.name ? " active" : "")}
+                      onClick={() => add(row.name)}
+                    >
+                      <span>{row.name}</span>
+                      {row.count > 0 ? <span className="pop-row-end">{row.count}</span> : null}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="gtag-pop-empty">{needle ? "Такой тег уже добавлен" : "Напиши название нового тега"}</p>
+              )}
             </div>
-          </div>
-        ) : null}
-        {ownRows.length > 0 || canCreate ? (
-          <div className="gtag-group" role="group" aria-labelledby={`${baseId}-own`}>
-            <span className="gtag-group-label" id={`${baseId}-own`}>
-              Мои
-            </span>
-            <div className="gtag-list" data-cols={colsFor(ownRows.length + (canCreate ? 1 : 0))}>
-              {ownRows.map(option)}
-              {canCreate ? (
-                <button
-                  type="button"
-                  id={optionId(CREATE)}
-                  role="option"
-                  tabIndex={-1}
-                  aria-selected={false}
-                  className={"gtag-option create" + (current === CREATE ? " cur" : "")}
-                  onClick={create}
-                >
-                  <span className="gtag-check">
-                    <Icon name="plus" />
-                  </span>
-                  <span className="gtag-name">Создать «{query.trim()}»</span>
-                </button>
-              ) : null}
-            </div>
-          </div>
-        ) : null}
-        {visible.length === 0 && !canCreate ? <p className="gtag-empty">Нет тегов</p> : null}
+          ) : null}
+        </div>
       </div>
     </div>
   );
-
-  function option(row: TagRow) {
-    const checked = mine.includes(row.name) || forum.includes(row.name);
-    const locked = isLocked(row.name);
-    return (
-      <button
-        key={row.name}
-        type="button"
-        id={optionId(row.name)}
-        role="option"
-        tabIndex={-1}
-        aria-selected={checked}
-        aria-disabled={locked || undefined}
-        className={"gtag-option" + (checked ? " on" : "") + (locked ? " forum" : "") + (current === row.name ? " cur" : "")}
-        title={locked ? "Тег с форума, меняется вместе со страницей игры" : undefined}
-        onClick={() => toggle(row.name)}
-      >
-        {locked ? (
-          <span className="gtag-lock">
-            <Icon name="globe" />
-          </span>
-        ) : (
-          <span className="gtag-check">{checked ? <Icon name="check" /> : null}</span>
-        )}
-        <span className="gtag-name">{row.name}</span>
-      </button>
-    );
-  }
 }

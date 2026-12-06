@@ -2,7 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { ORDER_DIRECTIONS, ORDER_LABELS, type Order, type OrderKey, type RateFilter } from "../lib/gameFilters";
+import type { TagRow } from "../lib/gameTags";
 import { pluralizeRu } from "../lib/pluralizeRu";
+import { GameTagFilter } from "./GameTagFilter";
 import { Icon } from "./Icon";
 
 interface GamesFilterPopoverProps {
@@ -20,6 +22,10 @@ interface GamesFilterPopoverProps {
   engineTotal: number;
   engine: string | null;
   onEngine: (engine: string | null) => void;
+  tagRows: TagRow[];
+  selectedTags: string[];
+  onToggleTag: (name: string) => void;
+  onDictionary: () => void;
   onReset: () => void;
   onClose: (restoreFocus: boolean) => void;
 }
@@ -39,6 +45,10 @@ export function GamesFilterPopover({
   engineTotal,
   engine,
   onEngine,
+  tagRows,
+  selectedTags,
+  onToggleTag,
+  onDictionary,
   onReset,
   onClose,
 }: GamesFilterPopoverProps) {
@@ -54,25 +64,31 @@ export function GamesFilterPopover({
       const el = ref.current;
       const anchor = document.getElementById(anchorId)?.getBoundingClientRect();
       if (!el || !anchor) return;
-      const margin = 12;
-      const left = Math.min(Math.max(margin, anchor.right - el.offsetWidth), window.innerWidth - margin - el.offsetWidth);
-      const top = Math.max(margin, Math.min(anchor.bottom + 8, window.innerHeight - margin - el.offsetHeight));
+      const margin = 16;
+      const minTop = 64;
+      const maxLeft = Math.max(margin, window.innerWidth - margin - el.offsetWidth);
+      const left = Math.min(Math.max(margin, anchor.right - el.offsetWidth), maxLeft);
+      const maxTop = Math.max(minTop, window.innerHeight - margin - el.offsetHeight);
+      const top = Math.max(minTop, Math.min(anchor.bottom + 8, maxTop));
       setPos({ left, top });
     }
     place();
+    const observer = typeof ResizeObserver === "function" && ref.current ? new ResizeObserver(place) : null;
+    if (ref.current) observer?.observe(ref.current);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [anchorId, engines.length, rate === undefined, rate !== null && rate !== undefined]);
+  }, [anchorId, engines.length, rate === undefined, rate !== null && rate !== undefined, tagRows.length, selectedTags.length]);
 
   const placed = pos !== null;
   useEffect(() => {
     if (!placed) return;
     const frame = requestAnimationFrame(() => setOpen(true));
-    ref.current?.querySelector<HTMLElement>(".games-filter-row[aria-checked='true']")?.focus();
+    ref.current?.querySelector<HTMLElement>(".games-filter-chip[aria-checked='true']")?.focus();
     return () => cancelAnimationFrame(frame);
   }, [placed]);
 
@@ -97,6 +113,7 @@ export function GamesFilterPopover({
   }, [anchorId]);
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (document.activeElement instanceof HTMLInputElement) return;
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
     const items = Array.from(ref.current?.querySelectorAll<HTMLElement>("button") ?? []);
     if (items.length === 0) return;
@@ -110,12 +127,12 @@ export function GamesFilterPopover({
   }
 
   const shownStars = hoverStar || (typeof rate === "number" ? rate : 0);
-  const active = (rate !== undefined && rate !== null) || engine !== null || favorite;
+  const active = (rate !== undefined && rate !== null) || engine !== null || favorite || selectedTags.length > 0;
 
   return createPortal(
     <div
       ref={ref}
-      className={"games-filter-pop" + (open && pos ? " open" : "")}
+      className={"pop-island games-filter-pop" + (open && pos ? " open" : "")}
       role="dialog"
       aria-modal="false"
       aria-label="Фильтры"
@@ -125,7 +142,7 @@ export function GamesFilterPopover({
       <div className="games-filter-head" id="games-filter-order">
         Порядок
       </div>
-      <div role="radiogroup" aria-labelledby="games-filter-order">
+      <div className="games-filter-chips" role="radiogroup" aria-labelledby="games-filter-order">
         {orders.map((key) => {
           const on = order.key === key;
           return (
@@ -134,11 +151,11 @@ export function GamesFilterPopover({
               type="button"
               role="radio"
               aria-checked={on}
-              className="games-filter-row"
+              className="games-filter-chip"
               title={on ? `${ORDER_DIRECTIONS[key][order.flip ? 1 : 0]}. Повторный клик — обратный порядок` : undefined}
               onClick={() => onOrder(key)}
             >
-              <span className="games-filter-name">{ORDER_LABELS[key]}</span>
+              <span className="games-filter-chip-name">{ORDER_LABELS[key]}</span>
               {on ? (
                 <span className="games-filter-dir" aria-label={ORDER_DIRECTIONS[key][order.flip ? 1 : 0]}>
                   <Icon name={order.flip ? "arrow-up" : "arrow-down"} />
@@ -202,17 +219,16 @@ export function GamesFilterPopover({
       <div className="games-filter-head" id="games-filter-engine">
         Движок
       </div>
-      <div role="radiogroup" aria-labelledby="games-filter-engine">
+      <div className="games-filter-chips" role="radiogroup" aria-labelledby="games-filter-engine">
         <button
           type="button"
           role="radio"
           aria-checked={engine === null}
-          className="games-filter-row"
+          className="games-filter-chip"
           onClick={() => onEngine(null)}
         >
-          <span className="games-filter-name">Все движки</span>
+          <span className="games-filter-chip-name">Все движки</span>
           <small>{engineTotal}</small>
-          {engine === null ? <Icon name="check" className="games-filter-check" /> : null}
         </button>
         {engines.map(([name, count]) => (
           <button
@@ -220,16 +236,27 @@ export function GamesFilterPopover({
             type="button"
             role="radio"
             aria-checked={engine === name}
-            className="games-filter-row"
+            className="games-filter-chip"
             onClick={() => onEngine(name)}
           >
             <i className="games-filter-dot" data-engine={name} aria-hidden="true" />
-            <span className="games-filter-name">{name}</span>
+            <span className="games-filter-chip-name">{name}</span>
             <small>{count}</small>
-            {engine === name ? <Icon name="check" className="games-filter-check" /> : null}
           </button>
         ))}
       </div>
+
+      {tagRows.length > 0 ? (
+        <>
+          <div className="games-filter-sep" />
+          <GameTagFilter
+            rows={tagRows}
+            selected={selectedTags}
+            onToggle={onToggleTag}
+            onDictionary={onDictionary}
+          />
+        </>
+      ) : null}
 
       {active ? (
         <div className="games-filter-foot">
