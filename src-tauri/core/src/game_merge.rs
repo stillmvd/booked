@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -195,16 +195,38 @@ pub fn find_groups(cards: &[PairCard], distinct: &BTreeSet<(i64, i64)>) -> Vec<V
     sorted.sort_by_key(|card| (card.created_at, card.id));
     let count = sorted.len();
 
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_page: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_exe: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, card) in sorted.iter().enumerate() {
+        for key in name_keys(card) {
+            by_name.entry(key).or_default().push(index);
+        }
+        if let Some((source, id)) = card.page_url.as_deref().and_then(page_key) {
+            by_page.entry(format!("{}:{id}", games::source_str(source))).or_default().push(index);
+        }
+        if let Some(key) = card.exe_path.as_deref().and_then(exe_key) {
+            by_exe.entry(key).or_default().push(index);
+        }
+    }
+
+    let mut candidates: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for bucket in by_name.values().chain(by_page.values()).chain(by_exe.values()) {
+        for (k, &left) in bucket.iter().enumerate() {
+            for &right in &bucket[k + 1..] {
+                candidates.insert((left.min(right), left.max(right)));
+            }
+        }
+    }
+
     let mut edges: BTreeMap<(usize, usize), MatchReasons> = BTreeMap::new();
-    for i in 0..count {
-        for j in i + 1..count {
-            let (a, b) = (sorted[i], sorted[j]);
-            if !(a.has_folder || b.has_folder) || distinct.contains(&ordered(a.id, b.id)) {
-                continue;
-            }
-            if let Some(reasons) = match_reasons(a, b) {
-                edges.insert((i, j), reasons);
-            }
+    for (i, j) in candidates {
+        let (a, b) = (sorted[i], sorted[j]);
+        if !(a.has_folder || b.has_folder) || distinct.contains(&ordered(a.id, b.id)) {
+            continue;
+        }
+        if let Some(reasons) = match_reasons(a, b) {
+            edges.insert((i, j), reasons);
         }
     }
 

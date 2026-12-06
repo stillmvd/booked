@@ -13,9 +13,14 @@ let running: Promise<GamesLibrary> | null = null;
 let queued: Promise<GamesLibrary> | null = null;
 let seq = 0;
 let lastDirect = 0;
+let loadedAt = 0;
 
 export function gamesSnapshot(): GamesLibrary | null {
   return current;
+}
+
+export function gamesLoadedAt(): number {
+  return loadedAt;
 }
 
 export function rememberGames(library: GamesLibrary) {
@@ -24,6 +29,7 @@ export function rememberGames(library: GamesLibrary) {
 
 function publish(library: GamesLibrary): GamesLibrary {
   const next = reuseLibrary(current, library);
+  if (next === current) return current;
   current = next;
   listeners.forEach((listener) => listener(next));
   return next;
@@ -31,6 +37,7 @@ function publish(library: GamesLibrary): GamesLibrary {
 
 export function publishGames(library: GamesLibrary): GamesLibrary {
   lastDirect = ++seq;
+  loadedAt = Date.now();
   return publish(library);
 }
 
@@ -38,7 +45,10 @@ export function loadGames(): Promise<GamesLibrary> {
   if (!running) {
     const id = ++seq;
     running = gamesLibrary()
-      .then((library) => (id < lastDirect && current ? current : publish(library)))
+      .then((library) => {
+        loadedAt = Date.now();
+        return id < lastDirect && current ? current : publish(library);
+      })
       .finally(() => {
         running = null;
       });

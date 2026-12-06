@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use scraper::{Html, Selector};
@@ -922,6 +923,31 @@ fn fill_tags(conn: &Connection, game: &mut Game) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn fill_all_tags(conn: &Connection, games: &mut [Game]) -> rusqlite::Result<()> {
+    if games.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT gt.game_id, t.name, gt.forum FROM tags t JOIN game_tags gt ON gt.tag_id = t.id \
+         ORDER BY gt.game_id, gt.forum, t.name_normalized",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut by_id: HashMap<i64, Vec<(String, bool)>> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let name: String = row.get(1)?;
+        let forum: bool = row.get::<_, i64>(2)? != 0;
+        by_id.entry(id).or_default().push((name, forum));
+    }
+    for game in games {
+        if let Some(links) = by_id.remove(&game.id) {
+            game.forum_tags = links.iter().filter(|(_, forum)| *forum).map(|(name, _)| name.clone()).collect();
+            game.tags = links.into_iter().map(|(name, _)| name).collect();
+        }
+    }
+    Ok(())
+}
+
 const GAME_SELECT: &str = "SELECT *, (SELECT MAX(at) FROM game_updates u WHERE u.game_id = games.id) AS last_update_at, \
      CAST(COALESCE(CASE WHEN json_valid(field_at) THEN json_extract(field_at, '$.decision') / 1000 END, created_at) AS INTEGER) \
      AS wished_at FROM games";
@@ -973,9 +999,7 @@ pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Game>> {
     let mut games: Vec<Game> = stmt
         .query_map([], row_to_game)?
         .collect::<rusqlite::Result<_>>()?;
-    for game in &mut games {
-        fill_tags(conn, game)?;
-    }
+    fill_all_tags(conn, &mut games)?;
     Ok(games)
 }
 
@@ -1166,7 +1190,15 @@ pub fn sync(conn: &mut Connection, folders: &[ScannedFolder]) -> rusqlite::Resul
                      version_installed = CASE WHEN version_source = 'folder' AND ?4 IS NOT NULL \
                          THEN ?4 ELSE version_installed END, \
                      title = CASE WHEN title_source = 'folder' THEN ?5 ELSE title END, \
-                     updated_at = unixepoch() WHERE id = ?6",
+                     updated_at = unixepoch() WHERE id = ?6 AND (
+                         folder_path IS NOT ?1
+                         OR folder_name IS NOT ?2
+                         OR (size_bytes IS NULL AND ?3 IS NOT NULL)
+                         OR (title_source = 'folder' AND title IS NOT ?5)
+                         OR (version_source = 'folder' AND ?4 IS NOT NULL AND version_installed IS NOT ?4)
+                         OR (status = 'finished' AND passed_version IS NULL AND version_installed IS NULL \
+                             AND version_source = 'folder' AND ?4 IS NOT NULL)
+                     )",
                     params![
                         folder.path,
                         folder.name,
@@ -1405,7 +1437,7 @@ pub fn set_engine(conn: &Connection, id: i64, engine: &str) -> rusqlite::Result<
 pub fn set_engine_guess(conn: &Connection, id: i64, engine: &str) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE games SET engine = ?1, updated_at = unixepoch() \
-         WHERE id = ?2 AND (engine IS NULL OR engine = ?3)",
+         WHERE id = ?2 AND (engine IS NULL OR engine = ?3) AND engine IS NOT ?1",
         params![engine, id, ENGINE_UNKNOWN],
     )?;
     Ok(())
@@ -1561,7 +1593,7 @@ pub fn games_without_manual_exe(conn: &Connection) -> rusqlite::Result<Vec<ExeTa
 pub fn set_exe_auto(conn: &Connection, id: i64, path: &str) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE games SET exe_path = ?1, exe_source = 'auto', updated_at = unixepoch() \
-         WHERE id = ?2 AND exe_source != 'manual'",
+         WHERE id = ?2 AND exe_source != 'manual' AND exe_path IS NOT ?1",
         params![path, id],
     )?;
     Ok(())
@@ -2275,6 +2307,86 @@ mod tests {
         assert_eq!(second.added, 0);
         assert_eq!(second.detached, 0);
         assert_eq!(list(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sync_keeps_row_untouched_when_nothing_changed() {
+        let mut conn = db();
+        sync(&mut conn, &[folder("PathOfDesire-0.5.2-pc")]).unwrap();
+        conn.execute("UPDATE games SET updated_at = 777", []).unwrap();
+
+        let report = sync(&mut conn, &[folder("PathOfDesire-0.5.2-pc")]).unwrap();
+        assert_eq!(report, SyncReport { added: 0, relinked: 0, detached: 0 });
+        let at: i64 = conn.query_row("SELECT updated_at FROM games", [], |row| row.get(0)).unwrap();
+        assert_eq!(at, 777);
+    }
+
+    #[test]
+    fn sync_rewrites_row_when_folder_name_changes_at_the_same_path() {
+        let mut conn = db();
+        sync(&mut conn, &[folder("PathOfDesire-0.5.2-pc")]).unwrap();
+        conn.execute("UPDATE games SET updated_at = 777", []).unwrap();
+
+        let renamed = ScannedFolder {
+            name: "PathOfDesire-0.6.0-pc".to_string(),
+            path: "E:\\Games\\PathOfDesire-0.5.2-pc".to_string(),
+            size_bytes: Some(1024),
+        };
+        sync(&mut conn, &[renamed]).unwrap();
+
+        let (name, version, at): (Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT folder_name, version_installed, updated_at FROM games",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("PathOfDesire-0.6.0-pc"));
+        assert_eq!(version.as_deref(), Some("0.6.0"));
+        assert_ne!(at, 777);
+    }
+
+    #[test]
+    fn engine_guess_does_not_rewrite_unknown_value() {
+        let mut conn = db();
+        sync(&mut conn, &[folder("PathOfDesire-0.5.2-pc")]).unwrap();
+        let id = list(&conn).unwrap()[0].id;
+
+        set_engine_guess(&conn, id, ENGINE_UNKNOWN).unwrap();
+        conn.execute("UPDATE games SET updated_at = 777", []).unwrap();
+        set_engine_guess(&conn, id, ENGINE_UNKNOWN).unwrap();
+
+        let at: i64 = conn.query_row("SELECT updated_at FROM games", [], |row| row.get(0)).unwrap();
+        assert_eq!(at, 777);
+
+        set_engine_guess(&conn, id, "Ren'Py").unwrap();
+        let engine: Option<String> =
+            conn.query_row("SELECT engine FROM games", [], |row| row.get(0)).unwrap();
+        assert_eq!(engine.as_deref(), Some("Ren'Py"));
+    }
+
+    #[test]
+    fn list_collects_tags_for_every_game() {
+        let mut conn = db();
+        sync(
+            &mut conn,
+            &[folder("PathOfDesire-0.5.2-pc"), folder("AHouseInTheRift-0.8.12-pc")],
+        )
+        .unwrap();
+        let games = list(&conn).unwrap();
+        let path_of_desire = games.iter().find(|g| g.title == "Path Of Desire").unwrap().id;
+        let house = games.iter().find(|g| g.title == "A House In The Rift").unwrap().id;
+
+        set_tags(&mut conn, path_of_desire, &["фэнтези".to_string(), "романтика".to_string()]).unwrap();
+        set_tags(&mut conn, house, &["хоррор".to_string()]).unwrap();
+        set_forum_tags(&conn, house, &["RPGM".to_string()]).unwrap();
+
+        let games = list(&conn).unwrap();
+        let by_id = |id: i64| games.iter().find(|g| g.id == id).unwrap();
+        assert_eq!(by_id(path_of_desire).tags, vec!["романтика".to_string(), "фэнтези".to_string()]);
+        assert!(by_id(path_of_desire).forum_tags.is_empty());
+        assert_eq!(by_id(house).tags, vec!["хоррор".to_string(), "RPGM".to_string()]);
+        assert_eq!(by_id(house).forum_tags, vec!["RPGM".to_string()]);
     }
 
     #[test]

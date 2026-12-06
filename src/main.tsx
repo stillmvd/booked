@@ -35,5 +35,11 @@ Promise.all([warmMediaPaths(), loadThumbs()])
 
 if (!isQuickAdd) {
   window.setTimeout(() => void backfillThumbs(), 4000);
-  window.addEventListener("focus", () => void backfillThumbs(true));
+  let lastFocusCheck = 0;
+  window.addEventListener("focus", () => {
+    const now = Date.now();
+    if (now - lastFocusCheck < 30_000) return;
+    lastFocusCheck = now;
+    void backfillThumbs(true);
+  });
 }

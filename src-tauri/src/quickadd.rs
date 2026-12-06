@@ -107,14 +107,47 @@ pub fn quick_add_set_dirty(state: State<QuickAdd>, dirty: bool) {
     state.dirty.store(dirty, Ordering::Relaxed);
 }
 
+fn build_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<tauri::WebviewWindow<R>> {
+    let window = WebviewWindowBuilder::new(app, QUICK_ADD_LABEL, WebviewUrl::App("index.html".into()))
+        .title("Booked")
+        .visible(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .center()
+        .inner_size(520.0, 360.0)
+        .disable_drag_drop_handler()
+        .build()
+        .ok()?;
+
+    let app_handle = app.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::Focused(false) = event {
+            let dirty = app_handle.state::<QuickAdd>().dirty.load(Ordering::Relaxed);
+            if !dirty {
+                if let Some(win) = app_handle.get_webview_window(QUICK_ADD_LABEL) {
+                    let _ = win.hide();
+                }
+            }
+        }
+    });
+    Some(window)
+}
+
 pub fn show_quick_add<R: tauri::Runtime>(app: &AppHandle<R>) {
     crate::tray::ensure_main_window(app);
-    if let Some(window) = app.get_webview_window(QUICK_ADD_LABEL) {
-        let _ = window.center();
-        let _ = window.show();
-        let _ = window.set_focus();
-        let _ = window.emit(QUICK_ADD_SHOW_EVENT, ());
-    }
+    let window = match app.get_webview_window(QUICK_ADD_LABEL) {
+        Some(window) => window,
+        None => match build_window(app) {
+            Some(window) => window,
+            None => return,
+        },
+    };
+    let _ = window.center();
+    let _ = window.show();
+    let _ = window.set_focus();
+    let _ = window.emit(QUICK_ADD_SHOW_EVENT, ());
 }
 
 pub fn global_shortcut_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
@@ -135,30 +168,6 @@ pub fn global_shortcut_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     app.manage(QuickAdd { dirty: AtomicBool::new(false) });
-
-    let window = WebviewWindowBuilder::new(app, QUICK_ADD_LABEL, WebviewUrl::App("index.html".into()))
-        .title("Booked")
-        .visible(false)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .center()
-        .inner_size(520.0, 360.0)
-        .disable_drag_drop_handler()
-        .build()?;
-
-    let app_handle = app.clone();
-    window.on_window_event(move |event| {
-        if let WindowEvent::Focused(false) = event {
-            let dirty = app_handle.state::<QuickAdd>().dirty.load(Ordering::Relaxed);
-            if !dirty {
-                if let Some(win) = app_handle.get_webview_window(QUICK_ADD_LABEL) {
-                    let _ = win.hide();
-                }
-            }
-        }
-    });
 
     let stored_combo = with_conn(&app.state::<Db>(), settings::read).ok().map(|s| s.quick_add_hotkey);
     let combo = stored_combo

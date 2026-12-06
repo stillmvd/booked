@@ -182,24 +182,44 @@ fn sync_state(db: &Db, state: &RootState) -> Result<(), String> {
     with_conn_mut(db, |conn| games::sync(conn, folders))?;
 
     let targets = with_conn(db, games::games_without_manual_exe)?;
+    let mut exes = Vec::new();
     for (id, base_name, folder_path, exe) in targets {
         if exe.is_some_and(|rel| Path::new(&folder_path).join(rel).is_file()) {
             continue;
         }
         let candidates = exe_candidates(Path::new(&folder_path));
         if let Some(path) = games::pick_exe(&candidates, &base_name) {
-            with_conn(db, |conn| games::set_exe_auto(conn, id, &path))?;
+            exes.push((id, path));
         }
+    }
+    if !exes.is_empty() {
+        with_conn_mut(db, |conn| {
+            let tx = conn.transaction()?;
+            for (id, path) in &exes {
+                games::set_exe_auto(&tx, *id, path)?;
+            }
+            tx.commit()
+        })?;
     }
 
     let unknown = with_conn(db, games::games_without_engine)?;
+    let mut engines = Vec::new();
     for (id, folder_path) in unknown {
         let names = top_level_names(Path::new(&folder_path));
         if names.is_empty() {
             continue;
         }
         let engine = games::engine_from_folder(&names).unwrap_or(games::ENGINE_UNKNOWN);
-        with_conn(db, |conn| games::set_engine_guess(conn, id, engine))?;
+        engines.push((id, engine));
+    }
+    if !engines.is_empty() {
+        with_conn_mut(db, |conn| {
+            let tx = conn.transaction()?;
+            for (id, engine) in &engines {
+                games::set_engine_guess(&tx, *id, engine)?;
+            }
+            tx.commit()
+        })?;
     }
     Ok(())
 }
