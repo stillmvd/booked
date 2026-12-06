@@ -1121,6 +1121,7 @@ button,
   overflow-y: auto;
   scrollbar-gutter: stable;
   padding: 16px 24px 96px;
+  will-change: scroll-position;
 }
 
 .showcase:focus {
@@ -5960,7 +5961,7 @@ html[data-glass="mica"] .app[data-section="games"] {
 }
 
 .games-grid-enter {
-  animation: games-grid-in 180ms var(--ease-expo) both;
+  animation: games-grid-in 180ms var(--ease-expo) backwards;
 }
 
 .games-scan-note {
@@ -6309,6 +6310,7 @@ html[data-glass="mica"] .app[data-section="games"] {
   overflow-y: auto;
   padding: 16px 24px 96px;
   scrollbar-gutter: stable;
+  will-change: scroll-position;
 }
 
 .games-body > * {
@@ -6331,6 +6333,26 @@ html[data-glass="mica"] .app[data-section="games"] {
 
 .games-block + .games-block {
   margin-top: var(--gap-band);
+}
+
+.games-vlist {
+  position: relative;
+  width: 100%;
+}
+
+.games-vrow {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+}
+
+.games-vrow-grid {
+  grid-template-columns: repeat(var(--vcols, 1), minmax(0, 1fr));
+}
+
+.games-vrow .games-block-head {
+  margin-bottom: 0;
 }
 
 .empty-folder.games-empty {
@@ -6476,6 +6498,7 @@ html[data-glass="mica"] .app[data-section="games"] {
   background: var(--raised);
   color: var(--fg);
   overflow: hidden;
+  contain: layout style;
   transition: background-color var(--dur-hover) var(--ease-hover);
 }
 
@@ -7061,7 +7084,6 @@ html[data-glass="mica"] .app[data-section="games"] {
   border: 0;
   background: none;
   cursor: pointer;
-  transform: scale(1);
   transition: transform var(--dur-pop) var(--ease-pop);
 }
 
@@ -7544,6 +7566,7 @@ html[data-glass="mica"] .app[data-section="games"] {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  will-change: scroll-position;
 }
 
 .game-screen:focus {

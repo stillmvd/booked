@@ -91,6 +91,7 @@ import { ShowcaseNote } from "./ShowcaseNote";
 import { GameTagDictionary } from "./GameTagDictionary";
 import { GameVersionPick } from "./GameVersionPick";
 import { GameVersionsNote } from "./GameVersionsNote";
+import { VirtualGamesGrid } from "./VirtualGamesGrid";
 
 import type { GameStatusFilter } from "../lib/history";
 
@@ -257,8 +258,14 @@ export function GamesPage({
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   const screenRef = useRef<HTMLDivElement>(null);
-  const savedScrollRef = useRef(0);
+  const pendingScrollRef = useRef<number | null>(null);
   const prevOpenIdRef = useRef<number | null>(openId);
+  const [prevOpenId, setPrevOpenId] = useState<number | null>(openId);
+  const [returningId, setReturningId] = useState<number | null>(null);
+  if (prevOpenId !== openId) {
+    setPrevOpenId(openId);
+    setReturningId(openId === null ? prevOpenId : null);
+  }
   const [libraryOrder, setLibraryOrder] = useState(() =>
     storedOrder(readStored(ORDER_KEY, null), readStored(GROUP_BY_LAUNCH_KEY, false), "launch", LIBRARY_ORDERS),
   );
@@ -472,7 +479,7 @@ export function GamesPage({
       e.preventDefault();
       setDropping(false);
       const id = Number(card.dataset.gameId);
-      if (openId === null) savedScrollRef.current = bodyRef.current?.scrollTop ?? 0;
+      if (openId === null) pendingScrollRef.current = bodyRef.current?.scrollTop ?? 0;
       setCoverDrop({ id, image: pick });
       setSelected(id);
       setOpenId(id);
@@ -607,11 +614,6 @@ export function GamesPage({
       setGames((list) => list.filter((game) => game.id !== id));
       setSelected((current) => (current === id ? null : current));
       setOpenId((current) => (current === id ? null : current));
-      if (openId === id) {
-        requestAnimationFrame(() => {
-          if (bodyRef.current) bodyRef.current.scrollTop = savedScrollRef.current;
-        });
-      }
     });
   }
 
@@ -621,11 +623,6 @@ export function GamesPage({
       setGames((list) => list.filter((game) => game.id !== id));
       setSelected((current) => (current === id ? null : current));
       setOpenId((current) => (current === id ? null : current));
-      if (openId === id) {
-        requestAnimationFrame(() => {
-          if (bodyRef.current) bodyRef.current.scrollTop = savedScrollRef.current;
-        });
-      }
     });
   }
 
@@ -748,7 +745,7 @@ export function GamesPage({
       closePanel();
       return;
     }
-    if (openId === null) savedScrollRef.current = bodyRef.current?.scrollTop ?? 0;
+    if (openId === null) pendingScrollRef.current = bodyRef.current?.scrollTop ?? 0;
     setSelected(id);
     setOpenId(id);
   }
@@ -781,7 +778,7 @@ export function GamesPage({
     if (highlightId === null) return;
     const target = games.find((game) => game.id === highlightId);
     if (!target) return;
-    if (openId === null) savedScrollRef.current = bodyRef.current?.scrollTop ?? 0;
+    if (openId === null) pendingScrollRef.current = bodyRef.current?.scrollTop ?? 0;
     const pocket = pocketOf(target);
     setStatus((current) => pocket ?? (current === "gone" || current === "wish" ? "all" : current));
     setSelected(highlightId);
@@ -1031,17 +1028,33 @@ export function GamesPage({
     if (loaded && openId !== null && openGame === null) setOpenId(null);
   }, [loaded, openId, openGame, setOpenId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const prev = prevOpenIdRef.current;
     prevOpenIdRef.current = openId;
     if (openId !== null) {
       screenRef.current?.focus({ preventScroll: true });
-    } else if (prev !== null) {
+      return;
+    }
+    if (prev !== null) {
       setCoverDrop(null);
-      requestAnimationFrame(() => {
-        if (bodyRef.current) bodyRef.current.scrollTop = savedScrollRef.current;
+      if (shown.length === 0) {
+        pendingScrollRef.current = null;
+        setReturningId(null);
+        return;
+      }
+      let raf = 0;
+      let tries = 0;
+      const focusReturned = () => {
+        if (pendingScrollRef.current !== null && tries < 4) {
+          tries += 1;
+          raf = requestAnimationFrame(focusReturned);
+          return;
+        }
         document.querySelector<HTMLElement>(`.games-grid .game-card[data-game-id="${prev}"] .game-card-open`)?.focus({ preventScroll: true });
-      });
+        setReturningId((cur) => (cur === prev ? null : cur));
+      };
+      raf = requestAnimationFrame(focusReturned);
+      return () => cancelAnimationFrame(raf);
     }
   }, [openId]);
 
@@ -1098,46 +1111,62 @@ export function GamesPage({
       />
     );
 
+  const picking = pickedGames.length > 0;
+  const renderGameCard = useCallback(
+    (game: Game) => (
+      <GameCard
+        key={game.id}
+        game={game}
+        selected={selected === game.id}
+        open={game.id === openId}
+        onSelect={onCardSelect}
+        onRate={onCardRate}
+        onFavorite={onCardFavorite}
+        onMenu={onCardMenu}
+        onLaunch={onCardLaunch}
+        onOpenPage={onCardOpenPage}
+        newVersion={badges.has(game.id)}
+        onVersions={onCardVersions}
+        run={runs.get(game.id)?.phase}
+        runStartedAt={runs.get(game.id)?.startedAt}
+        pickable={inWish && canDownload(game)}
+        picked={picked.has(game.id)}
+        picking={picking}
+        onPick={onCardPick}
+        progress={queued.get(game.id)}
+      />
+    ),
+    [
+      selected,
+      openId,
+      onCardSelect,
+      onCardRate,
+      onCardFavorite,
+      onCardMenu,
+      onCardLaunch,
+      onCardOpenPage,
+      badges,
+      onCardVersions,
+      runs,
+      inWish,
+      picked,
+      picking,
+      onCardPick,
+      queued,
+    ],
+  );
+
   const gridNode = (
-    <>
-      {blocks.map((block) => {
-        return (
-          <section key={block.key} className="games-block" aria-label={block.label || undefined}>
-            {block.label ? (
-              <h2 className="band-head games-block-head">
-                <span>{block.label}</span>
-                <span className="band-head-count">{block.items.length}</span>
-              </h2>
-            ) : null}
-            <div className="games-grid">
-              {block.items.map((game) => (
-                <GameCard
-                  key={game.id}
-                  game={game}
-                  selected={selected === game.id}
-                  open={game.id === openId}
-                  onSelect={onCardSelect}
-                  onRate={onCardRate}
-                  onFavorite={onCardFavorite}
-                  onMenu={onCardMenu}
-                  onLaunch={onCardLaunch}
-                  onOpenPage={onCardOpenPage}
-                  newVersion={badges.has(game.id)}
-                  onVersions={onCardVersions}
-                  run={runs.get(game.id)?.phase}
-                  runStartedAt={runs.get(game.id)?.startedAt}
-                  pickable={inWish && canDownload(game)}
-                  picked={picked.has(game.id)}
-                  picking={pickedGames.length > 0}
-                  onPick={onCardPick}
-                  progress={queued.get(game.id)}
-                />
-              ))}
-            </div>
-          </section>
-        );
-      })}
-    </>
+    <VirtualGamesGrid
+      blocks={blocks}
+      totalCount={shown.length}
+      scrollRef={bodyRef}
+      isWish={inWish}
+      active={openGame === null}
+      pinnedId={selected ?? returningId}
+      pendingScrollTop={pendingScrollRef}
+      renderCard={renderGameCard}
+    />
   );
 
   const gamesNode = shown.length === 0 ? emptyNode : gridNode;
